@@ -2870,8 +2870,242 @@ function expertFinisher(seat, card) {
   });
 }
 
-// 最大10候補、3手。実エンジンを動かさず、確定している消費と空き枠だけを仮更新する。
-// 未知のドローや新しく解禁された行動は解決後の再計画に任せる。
+function expertRemainingStrikes(card) {
+  // 旧形式の使用回数を補完する際も実カードには書き込まない。
+  const uses = ensureMultiAttackUses({...card});
+  let count = 1;
+  if (!card.cannotStandThisTurn) {
+    for (const {n,keyword} of MULTI_ATTACK_KEYWORDS) {
+      if (hasKeyword(card,keyword)) count = Math.max(count,n-(uses[n] || 0));
+    }
+  }
+  return count;
+}
+
+// 実際に選べる初手と、展開後だけ可能になる仮の手を分離する。
+// ドローは枚数だけを加算し、未知のカードには行動を割り当てない。
+function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
+  const p = state.players[seat], foe = state.players[1-seat];
+  const cache = new Map();
+  function unit(card) {
+    if (!cache.has(card)) cache.set(card,{
+      card, id:card.instanceId, size:effectiveSizeSafe(card), soul:card.soul?.length || 0,
+      power:visiblePower(card), critical:visibleCritical(card), defense:visibleDefense(card),
+      strikes:card.used || card.cannotAttackThisTurn ? 0 : expertRemainingStrikes(card),
+      pierce:hasKeyword(card,"penetrate"), guard:hasKeyword(card,"soulguard"),
+      through:hasKeyword(card,"canAttackWithCenter"), throughLarge:hasKeyword(card,"canAttackWithSize3Center")
+    });
+    return cache.get(card);
+  }
+  const field = {};
+  for (const [zone,card] of Object.entries(p.field)) if (card) field[zone] = unit(card);
+  const start = {field, free:fieldSizeLimit(p)-getFieldSize(p), gauge:available, life:p.life,
+    hand:p.hand.length, known:p.hand.length, deck:p.deck.length, damage:0, spent:[], activated:[], limits:[], score:0, line:[]};
+  const total = (steps,op) => (steps || []).reduce((v,s) =>
+    v + (s.op === op && !s.amountFrom && !s.condition && !s.conditions?.length ? Number(s.amount ?? 1) || 0 : 0),0);
+  // ドロップから1枚選んでコールする一本道だけを扱う。未知の山札は列挙しない。
+  function dropCalls(c,a) {
+    if (a?.script?.length!==2) return;
+    const [pick,call]=a.script;
+    if (pick.op!=="selectCards" || pick.from!=="drop" || pick.controller!=="self" || pick.max!==1 ||
+        call.op!=="callSelectedToEmptyZones" || call.var!==pick.var || call.payCost!=="call") return;
+    return scriptCardSelectionCandidates(pick,{owner:seat,card:c.card,ability:a,vars:{}})
+      .filter(e=>e.owner===seat && canCallCardNow(seat,e.card,{from:"drop"}))
+      .sort((a,b)=>aiEntryValue(b)-aiEntryValue(a)).map(({card})=>{
+        const cost=cardCostSteps(p,card,"call",{callFromZone:"drop"});
+        const steps=cost.exists ? cost.steps : legacyCostToSteps(p,card,"call");
+        if (steps.some(s=>!["payGauge","payLife"].includes(s.op))) return null;
+        const zones=(call.zones || fieldZones).filter(z=>!isCallZoneBlocked(seat,card,z));
+        return {unit:unit(card),zones,gauge:expertGaugeCost(steps),life:total(steps,"payLife")};
+      }).filter(Boolean);
+  }
+  function describe(c) {
+    const a = c.action.ability;
+    const sacrifice = c.slot && expertSingleSacrifice(c.card) &&
+      expertCallCostChoices(p,c.card).sort((a,b)=>aiEntryValue(a)-aiEntryValue(b))[0]?.zone;
+    const effects = a?.effects?.length ? a.effects : a?.script || [];
+    const fusion = effects.some(e => e.op === "moveSelfToTargetSoul") && a.target?.controller === "self";
+    const costs = c.costs || [];
+    const limit = a && c.card && normalizedAbilityLimit(a);
+    const limitKey = limit?.scope === "turn" ? abilityLimitKey(c.card,a,limit) : null;
+    return {...c, limitKey, summons:dropCalls(c,a), sacrifice, soulCost:total(costs,"discardSoul"), unit:c.card && unit(c.card), fusion, filter:a?.target?.filter || {},
+      mill:total(costs,"moveTopDeckToDrop")+total(costs,"putTopDeckToDrop")+total(effects,"moveTopDeckToDrop"), rest:costs.some(s => s.op === "restSource"), discard:total(costs,"discardHand"),
+      lifeCost:total(costs,"payLife"), lifeGain:total(effects.filter(e=>e.player !== "opponent"),"gainLife"),
+      draw:total(effects,"draw"), charge:total(effects,"putTopDeckToGauge"),
+      damage:total(effects.filter(e=>e.player === "opponent"),"dealDamage")};
+  }
+  const roots = [...candidates].sort((a,b)=>b.score-a.score).slice(0,10).map(describe);
+  if (!roots.length) return null;
+  const follow = [...roots];
+  // ゲージ不足・満員で列挙されなかった単純な通常コールを再評価する。
+  if (allowUnlock && roots.some(c=>c.charge || c.fusion || c.card?.abilities?.some(a=>
+      a.effects?.some(e=>e.op === "moveSelfToTargetSoul" || e.op === "putTopDeckToGauge")))) {
+    for (const card of p.hand) {
+      if (card.type !== "monster" || !isCallableMonster(card) || card.cannotCallNormally ||
+          card.callStack || card.callConditions?.length || !aiCallDeclarable(seat,card)) continue;
+      const cost = cardCostSteps(p,card,"call");
+      const costs = cost.exists ? cost.steps : legacyCostToSteps(p,card,"call");
+      if (costs.some(s=>s.op !== "payGauge")) continue;
+      const gauge = expertGaugeCost(costs);
+      for (const slot of fieldZones) {
+        const id = card.instanceId;
+        if (isCallZoneBlocked(seat,card,slot) || candidates.some(c=>c.id===id && c.slot===slot)) continue;
+        if (!field[slot] && gauge<=available && unit(card).size<=start.free) continue;
+        follow.push(describe({kind:"call",id,card,slot,gauge,costs,score:3+unit(card).critical,
+          action:{key:"call:"+id+":"+slot}}));
+      }
+    }
+  }
+  // 新規コール・着任後の単純な場の起動。条件分岐・選択スクリプトは実解決後に再計画する。
+  for (const u of new Set(follow.filter(c=>c.slot && c.unit).map(c=>c.unit))) {
+    for (const a of u.card.abilities || []) {
+      if (a.kind !== "activated" || !a.timing?.includes("main") || a.fromHandOnly || a.fromSoulOnly ||
+          isAbilityLimitUsed(seat,u.card,a) ||
+          a.conditions?.some(s=>s.op !== "sourceZoneIn") || a.script?.length ||
+          a.cost?.some(s=>!["payGauge","restSource","payLife"].includes(s.op)) ||
+          !a.effects?.some(e=>["moveSelfToTargetSoul","putTopDeckToGauge"].includes(e.op))) continue;
+      follow.push(describe({kind:"field",id:u.id,card:u.card,gauge:expertGaugeCost(a.cost),
+        costs:a.cost,score:5,action:{key:"field:"+u.id+":"+a.id,ability:a}}));
+    }
+  }
+  function advance(b,c) {
+    const active = c.kind === "field", hand = !active && c.kind !== "drop";
+    const source = active && Object.keys(b.field).find(z=>b.field[z].id===c.id);
+    if (active && (!source || b.activated.includes(c.id) ||
+        c.action.ability?.conditions?.some(s=>s.op==="sourceZoneIn" && !s.zones.includes(source)))) return;
+    if (!active && b.spent.includes(c.id)) return;
+    if (c.limitKey && b.limits.includes(c.limitKey)) return;
+    if (c.gauge>b.gauge || c.lifeCost>=b.life || b.hand < Number(hand)+c.discard) return;
+    if (hand && b.known<=0) return;
+    const n = {...b,field:{...b.field},gauge:b.gauge-c.gauge+c.charge,
+      life:b.life-c.lifeCost+c.lifeGain+Number(c.kind==="buddycall"),
+      hand:b.hand-Number(hand)-c.discard+c.draw, known:Math.min(b.known-Number(hand),b.hand-Number(hand)-c.discard),
+      deck:b.deck-c.draw-c.charge-c.mill, damage:b.damage+c.damage,
+      line:[...b.line,c.action.key],score:b.score+c.score*0.65**b.line.length};
+    if (c.limitKey) n.limits=[...b.limits,c.limitKey];
+    if (active) n.activated=[...b.activated,c.id];
+    else n.spent=[...b.spent,c.id];
+    if (c.summons?.length) {
+      const summon=c.summons.find(t=>t.gauge<=n.gauge && t.life<n.life && t.unit.size<=n.free &&
+        !b.spent.includes(t.unit.id) && t.zones.some(z=>!n.field[z]));
+      if (!summon && b.line.length) return;
+      if (summon) {
+        const z=summon.zones.find(z=>!n.field[z]);
+        n.field[z]=summon.unit;
+        n.free-=summon.unit.size;
+        n.gauge-=summon.gauge;
+        n.life-=summon.life;
+        n.spent=[...n.spent,summon.unit.id];
+        n.score+=(5+summon.unit.critical)*0.65**b.line.length;
+      }
+    }
+    if (c.sacrifice) {
+      if (!b.field[c.sacrifice] || b.field[c.sacrifice] !== field[c.sacrifice]) return;
+      if (fieldZones.includes(c.sacrifice)) n.free+=b.field[c.sacrifice].size;
+      delete n.field[c.sacrifice];
+    }
+    if (c.slot && c.unit) {
+      const old = b.field[c.slot];
+      if (old && b.line.length && old !== field[c.slot]) return;
+      if (!isItemZone(c.slot)) {
+        if (old && c.kind !== "call-stack" && !c.card.callStack) return;
+        if (!old && c.kind === "call-stack") return;
+        n.free += (old?.size || 0)-c.unit.size;
+        if (n.free<0 && b.line.length) return;
+      }
+      n.field[c.slot] = {...c.unit,soul:c.unit.soul+Number(!!old && !isItemZone(c.slot))};
+    }
+    if (active && (c.rest || c.soulCost)) {
+      const u = b.field[source];
+      if (u.soul<c.soulCost) return;
+      n.field[source] = {...u,strikes:c.rest ? 0 : u.strikes,soul:u.soul-c.soulCost};
+    }
+    if (c.fusion && c.card) {
+      const zone = Object.keys(n.field).find(z=>z!==source &&
+        matchesCardFilter(n.field[z].card,c.filter,{owner:seat}));
+      if (!zone) return;
+      const host = {...n.field[zone]};
+      host.soul++;
+      for (const e of c.card.soulContinuous || []) {
+        if (e.condition || e.conditions?.length || !matchesCardFilter(host.card,e.filter || {},{owner:seat})) continue;
+        if (e.op === "modifyStats") for (const k of ["power","defense","critical"]) host[k]+=Number(e[k])||0;
+        if (e.op === "grantKeyword" && e.keyword==="soulguard") host.guard=true;
+      }
+      n.field[zone] = host;
+      if (active) {
+        if (fieldZones.includes(source)) n.free+=b.field[source].size;
+        delete n.field[source];
+      }
+    }
+    return n;
+  }
+  const enemy = Object.entries(foe.field).filter(([z,c])=>c && !isFaceHiddenCard(c) &&
+    (fieldZones.includes(z)||isItemZone(z))).map(([z,c])=>({...unit(c),zone:z}));
+  const wall = enemy.find(u=>u.zone==="center");
+  const armor = Math.max(0,...enemy.filter(u=>isItemZone(u.zone) && isDefenseItem(u.card)).map(u=>u.defense));
+  const incoming = enemy.reduce((v,u)=>v+(isItemZone(u.zone) && wall && !u.through ? 0 : Math.max(0,u.critical)),0);
+  // 攻撃フェイズで再探索する前の概算。最小限の打点でセンターを突破し、残る打点を数える。
+  function evaluate(b) {
+    const strikes = [];
+    for (const [z,u] of Object.entries(b.field)) {
+      if (!fieldZones.includes(z) && !isItemZone(z)) continue;
+      if (isItemZone(z) && b.field.center && !u.through && !(u.throughLarge && b.field.center.size===3)) continue;
+      if (u.card.cannotAttackZones?.includes(z)) continue;
+      if (state.fieldAttackBanThisTurn?.[seat] || fieldZones.includes(z) && state.monsterAttackForbidden?.[seat]) continue;
+      for (let i=0;i<Math.min(3,u.strikes);i++) strikes.push(u);
+    }
+    let damage=b.damage, blocks=wall ? 1+(wall.guard ? wall.soul : 0) : 0;
+    strikes.sort((a,b)=>b.critical-a.critical);
+    const limit = state.turnCount===1 ? 1 : 3;
+    for (let i=0;i<limit && strikes.length;i++) {
+      if (blocks) {
+        const breaker = strikes.filter(u=>u.power>=wall.defense)
+          .sort((a,b)=>(a.pierce ? 0 : a.critical)-(b.pierce ? 0 : b.critical))[0];
+        if (!breaker) break;
+        strikes.splice(strikes.indexOf(breaker),1);
+        if (breaker.pierce) damage+=breaker.critical;
+        blocks--;
+      } else {
+        const hit = strikes.findIndex(u=>u.power>=armor);
+        if (hit<0) break;
+        damage+=strikes.splice(hit,1)[0].critical;
+      }
+    }
+    const center = b.field.center;
+    const danger = incoming>=b.life && !center;
+    const lethal = damage>=foe.life;
+    let value = b.score + Math.min(foe.life,damage)*0.6;
+    if (lethal) value+=foe.hand.length ? 12 : 24;
+    if (!lethal && danger) value-=10;
+    if (!lethal && b.gauge<reserve) value-=6;
+    if (center?.guard && center.soul) value+=2;
+    if (b.deck<=0 && start.deck>0) value-=100;
+    return {value,damage,danger,lethal};
+  }
+  // 攻撃へ移る選択肢も比較する。レスト・合体で致死打点を失う場合などは起動を見送る。
+  const pass=evaluate(start);
+  let best={...pass,action:null,board:start};
+  function search(b,first) {
+    const result = evaluate(b);
+    if (result.value>best.value) best={...result,action:first,board:b};
+    if (b.line.length===3 || b.damage>=foe.life || (b.deck<=0 && start.deck>0)) return;
+    let width=0;
+    for (const c of follow) {
+      const next = advance(b,c);
+      if (next) {
+        search(next,first);
+        if (++width===10) break;
+      }
+    }
+  }
+  for (const c of roots) {
+    const b=advance(start,c);
+    if (b) search(b,c.action);
+  }
+  return best;
+}
+
+// 実行するのは現在の盤面で列挙された合法な初手だけ。
 function expertPlanMain(seat, actions) {
   const p = state.players[seat];
   const plan = expertProfile(seat);
@@ -2883,13 +3117,18 @@ function expertPlanMain(seat, actions) {
   for (const action of actions) {
     if (!(action.score > 0)) continue;
     const [kind,id,zone] = action.key.split(":");
-    const card = p.hand.find(c => c.instanceId === id);
-    const role = plan.get(card?.id);
+    const card = kind === "field" ? Object.values(p.field).find(c=>c?.instanceId===id) : p.hand.find(c => c.instanceId === id);
+    const role = kind==="field" ? null : plan.get(card?.id);
     const call = ["call","buddycall","call-stack"].includes(kind);
     const equip = kind === "equip" || kind === "arrive" || action.ability?.effects?.some(e => e.op === "equipSelf");
     const slot = call ? zone : equip ? "item" : null;
     const purpose = call ? "call" : kind === "arrive" ? "arrival" : kind === "use" ? "cast" : kind;
-    const costs = action.ability?.cost || card?.costs?.[purpose];
+    let costs = [];
+    if (card && action.ability) costs = adjustedAbilityCostSteps(p,card,action.ability);
+    else if (card) {
+      const cost = cardCostSteps(p,card,purpose);
+      costs = cost.exists ? cost.steps : legacyCostToSteps(p,card,purpose);
+    }
     const gauge = expertGaugeCost(costs);
     if (role?.roles.has("nullifyPendingAction") && kind === "use" &&
         action.ability?.script?.some(s => s.op === "chooseBranch") &&
@@ -2910,7 +3149,6 @@ function expertPlanMain(seat, actions) {
         isCounterAbility(action.ability)) continue;
     if (slot === "center" && !p.field.center && p.field.item && visibleCritical(p.field.item) >= 2 &&
         !hasKeyword(p.field.item,"canAttackWithCenter") && p.life > 3) continue;
-    const size = call ? effectiveSizeSafe(card) - (p.field[zone] ? effectiveSizeSafe(p.field[zone]) : 0) : 0;
     let score = action.score;
     if (equip && card?.allowExtraItemEquip && !p.field.item) score += 12;
     if (equip && !p.field.item && role?.roles.has("equipSelf")) score += 9;
@@ -2935,23 +3173,10 @@ function expertPlanMain(seat, actions) {
       });
       if (unlock) score += 4 + Math.min(2,role.support / 4);
     }
-    candidates.push({action,id,slot,gauge,size,score});
+    candidates.push({action,id,slot,gauge,kind,card,costs,score});
   }
-  const top = candidates.sort((a,b) => b.score-a.score).slice(0,10);
-  function follow(first, second, free, gauge) {
-    let best = 0;
-    for (const c of top) {
-      if (c.id === first.id || c.id === second?.id || c.gauge > gauge || c.size > free) continue;
-      if (c.slot && (c.slot === first.slot || c.slot === second?.slot)) continue;
-      const next = second ? 0 : follow(first,c,free-c.size,gauge-c.gauge);
-      best = Math.max(best,c.score + 0.65 * next);
-    }
-    return best;
-  }
-  const free = fieldSizeLimit(p) - getFieldSize(p);
-  return aiPickBestAction(top.map(c => ({
-    ...c.action, score:c.score + 0.65 * follow(c,null,free-c.size,available-c.gauge)
-  })));
+  const result = expertMainForecast(seat,candidates,available,reserve,!finish && !setup);
+  return result?.action || null;
 }
 
 function expertPlanAttack(seat, actions) {
@@ -2978,14 +3203,7 @@ function expertAttackForecast(seat, actions, prior) {
     const attackers = group.map(slot => {
       if (!units.has(slot)) {
         const card = slot.card;
-        // 旧形式の使用回数を補完する際も実カードには書き込まない。
-        const uses = ensureMultiAttackUses({...card});
-        let count = 1;
-        if (!card.cannotStandThisTurn) {
-          for (const {n,keyword} of MULTI_ATTACK_KEYWORDS) {
-            if (hasKeyword(card,keyword)) count = Math.max(count,n-(uses[n] || 0));
-          }
-        }
+        const count = expertRemainingStrikes(card);
         units.set(slot,{
           index:strikes.length, power:visiblePower(card), defense:visibleDefense(card),
           pierce:hasKeyword(card,"penetrate") ? visibleCritical(card) : 0,

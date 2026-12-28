@@ -520,3 +520,120 @@ test("反撃で失う多回攻撃を追撃に数えず、探索は3回までに�
   enemy.field.center.keywords.push("counterattack");
   assert.ok(read().open<1000);
 });
+
+test("メイン先読みはチャージ後に初めて払えるコールを読み、未知の手札と山札を参照しない", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  const charge=unit("charge",0,0,{type:"spell"});
+  const ace=unit("ace",6000,3,{costs:{call:[{op:"payGauge",amount:2}]}});
+  own.hand=[charge,ace,unit("other")];
+  own.gauge=[unit("g")];
+  enemy.life=3;
+  const actions=[
+    {key:"use:other",score:14,ability:{cost:[{op:"payGauge",amount:1}]}},
+    {key:"use:charge",score:5,ability:{effects:[{op:"putTopDeckToGauge",amount:1}]}}
+  ];
+  const before=JSON.stringify(state);
+  assert.equal(ctx.expertPlanMain(0,actions).key,"use:charge");
+  assert.equal(JSON.stringify(state),before);
+  const hide=cards=>new Proxy(cards,{get(target,k){
+    if(k==="length") return target.length;
+    throw Error("非公開情報を参照 "+String(k));
+  }});
+  own.deck=hide(own.deck);
+  enemy.deck=hide(enemy.deck);
+  enemy.hand=hide(enemy.hand);
+  state.deckIds=new Proxy(state.deckIds,{get(t,k){
+    if(k==="1") throw Error("相手レシピを参照");
+    return t[k];
+  }});
+  assert.equal(ctx.expertPlanMain(0,actions).key,"use:charge");
+  actions[1].ability.effects[0].amount=0;
+  assert.equal(ctx.expertPlanMain(0,actions).key,"use:other");
+});
+
+test("メイン先読みでコール→星合体→空いたサイズで再展開できる", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  const host=own.field.center=unit("host",5000,2,{size:2,attributes:["ネオドラゴン"]});
+  const part=unit("part",1000,1,{abilities:[{
+    id:"fusion",kind:"activated",timing:["main"],conditions:[{op:"sourceZoneIn",zones:["left","right"]}],
+    target:{controller:"self",filter:{attribute:"ネオドラゴン"}},
+    effects:[{op:"moveSelfToTargetSoul"}]
+  }],soulContinuous:[{op:"modifyStats",critical:1}]});
+  const ace=unit("ace",5000,3);
+  own.hand=[part,ace];
+  enemy.life=6;
+  const actions=[part,ace].map((card,i)=>({kind:"call",id:card.id,card,slot:"left",gauge:0,score:8+i,
+    action:{key:"call:"+card.id+":left"}}));
+  const result=ctx.expertMainForecast(0,actions,0,0,true);
+  assert.deepEqual(Array.from(result.board.line),["call:part:left","field:part:fusion","call:ace:left"]);
+  assert.equal(result.board.free,0);
+  assert.equal(result.board.hand,0);
+  assert.equal(result.board.field.center.soul,1);
+  assert.equal(result.damage,6);
+  assert.equal(host.soul.length,0);
+  assert.equal(host.critical,2);
+});
+
+test("着任後の起動コストでレストした戦艦を攻撃に数えない", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  const ship=unit("ship",6000,3,{size:5,keywords:["arrival"],abilities:[{
+    id:"boost",kind:"activated",timing:["main"],cost:[{op:"restSource"}],
+    effects:[{op:"putTopDeckToGauge",amount:1}]
+  }]});
+  own.hand=[ship];
+  const read=()=>ctx.expertMainForecast(0,[{card:ship,id:"ship",kind:"arrive",slot:"item",
+    action:{key:"arrive:ship"},score:10,gauge:1}],1,0,true);
+  enemy.life=3;
+  let result=read();
+  assert.equal(result.board.line.length,1);
+  assert.equal(result.damage,3);
+  assert.equal(result.board.gauge,0);
+  enemy.life=10;
+  result=read();
+  assert.equal(result.board.line.length,2);
+  assert.equal(result.board.gauge,1);
+  assert.equal(result.damage,0);
+  assert.equal(result.board.free,3);
+});
+
+test("メイン先読みは勝ち筋を消す単独の起動を見送り、レストが安全なら使う", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  enemy.hand=[];
+  own.field.left=unit("attacker",5000,3);
+  const actions=[{key:"field:attacker::charge",score:6,ability:{
+    kind:"activated",cost:[{op:"restSource"}],effects:[{op:"putTopDeckToGauge",amount:1}]
+  }}];
+  enemy.life=3;
+  assert.equal(ctx.expertPlanMain(0,actions),null);
+  enemy.life=6;
+  assert.equal(ctx.expertPlanMain(0,actions),actions[0]);
+});
+
+test("メイン先読みは同名ターン制限と対抗用ゲージを共有する", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  own.hand=[unit("a"),unit("b")];
+  const candidates=own.hand.map(card=>({kind:"use",id:card.id,card,score:5,gauge:1,
+    action:{key:"use:"+card.id,ability:{kind:"spell",limit:{scope:"turn",key:"shared"}}}}));
+  const forecast=()=>ctx.expertMainForecast(0,candidates,2,1,true);
+  assert.equal(forecast().board.line.length,1);
+  candidates[1].action.ability.limit.key="second";
+  assert.equal(forecast().board.gauge,1);
+  assert.equal(ctx.expertMainForecast(0,candidates,2,0,true).board.gauge,0);
+});
+
+test("メイン先読みは相手の公開打点で致死になるライフ支払いを見送る", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  own.life=4;
+  own.hand=[unit("cost")];
+  enemy.field.left=unit("threat",5000,3);
+  const actions=[{key:"use:cost",score:5,ability:{cost:[{op:"payLife",amount:1}]}}];
+  assert.equal(ctx.expertPlanMain(0,actions),null);
+  own.field.center=unit("wall");
+  assert.equal(ctx.expertPlanMain(0,actions),actions[0]);
+});
