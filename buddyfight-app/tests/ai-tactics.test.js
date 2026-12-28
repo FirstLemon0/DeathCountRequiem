@@ -131,3 +131,118 @@ test("防御装備の上限により単騎の方が有利なら連携しない",
   own.field.right=unit("b",1000,2);
   assert.equal(best(),"attack:a:fighter");
 });
+
+test("超上級は席ごとに独立し、着任時の任意ソウルを活用する", () => {
+  ai.setLevel("expert",0);
+  assert.equal(ai.getLevel(1),"advanced");
+  const entries = [{card:unit("a")},{card:unit("b")}];
+  const select = promptSeat => ctx.aiChooseSelection(entries,{
+    promptSeat, purpose:"cost", aiLoadSoul:true, min:0, max:2
+  });
+  assert.equal(select(0).length,2);
+  assert.equal(select(1).length,0);
+});
+
+test("超上級はゲージを共有する手順を比較し、盤面を変更しない", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  own.hand = [unit("large"),unit("a"),unit("b")];
+  own.gauge = [unit("g1"),unit("g2")];
+  const actions = own.hand.map((card,i) => ({
+    key:"use:"+card.instanceId, score:i ? 8 : 11,
+    ability:{cost:[{op:"payGauge",amount:i ? 1 : 2}]}
+  }));
+  const before = JSON.stringify(state);
+  assert.equal(ctx.expertPlanMain(0,actions).key,"use:a");
+  assert.equal(JSON.stringify(state),before);
+});
+
+test("追加コール時は攻撃できる味方を上書きしない", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("a");
+  own.field.right=unit("b",5000,3,{used:true});
+  const entries=["left","right"].map(zone=>({zone,card:unit("new")}));
+  assert.equal(ctx.aiChooseSelection(entries,{promptSeat:0,aiCallZone:true,min:1,max:1})[0].zone,"right");
+});
+
+test("超上級の実戦で星合体・着任・逆天解決後の追加コールが成立する", async () => {
+  const {context,api} = require("../server/engine-host").createEngineContext();
+  await api.loadGameData();
+  context.__BUDDYFIGHT_SERVER__=false;
+  context.__BUDDYFIGHT_TEST__=true;
+  const cpu=context.__buddyfightAiApi;
+  cpu.setWaitMs(0);
+  cpu.ui.firstSelect={value:"0"};
+  const original=context.addLog;
+  const logs=[];
+  context.addLog=(msg,...args)=>{logs.push(msg);return original(msg,...args);};
+  for (const [id,pattern] of [
+    ["bf-h-td01-dragonic-star",/竜装機.*ソウルに入れました/],
+    ["recommend-201706-3",/サツキで.*コールしました/],
+    ["recommend-201802-4",/サツキGのソウルからコールできる[\s\S]*サツキGで.*コールしました/],
+  ]) {
+    logs.length=0;
+    api.elements.p1DeckSelect.value=api.elements.p2DeckSelect.value=id;
+    cpu.setSeats([true,true]);
+    cpu.setLevel("expert");
+    api.newGame({seed:101});
+    for(let i=0;i<8 && cpu.hasWork();i++) await cpu.pump();
+    assert.equal(cpu.session.errorCount,0);
+    assert.ok(api.getState().winner);
+    assert.ok(pattern.test(logs.join("\n")),id);
+  }
+});
+
+test("必殺技の致死条件がそろったら4ゲージと空きセンターを残す", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  enemy.life=4;
+  own.gauge=Array.from({length:4},(_,i)=>unit("g"+i));
+  const impact=unit("finish",0,0,{type:"impact",abilities:[{
+    kind:"impact",timing:["final"],cost:[{op:"payGauge",amount:4}],
+    conditions:[{op:"opponentLifeLte",amount:4},{op:"bothCentersEmpty"}],
+    effects:[{op:"dealDamage",player:"opponent",amount:4}]
+  }]});
+  own.hand=[impact,unit("a"),unit("b")];
+  const actions=[
+    {key:"call:a:center",score:20},
+    {key:"use:b",score:15,ability:{cost:[{op:"payGauge",amount:1}]}},
+    {key:"call:a:left",score:5}
+  ];
+  assert.equal(ctx.expertPlanMain(0,actions).key,"call:a:left");
+  enemy.life=5;
+  assert.equal(ctx.expertPlanMain(0,actions).key,"call:a:center");
+});
+
+test("星合体の組み合わせを自分のレシピだけから抽出する", () => {
+  state.deckIds[0]="bf-h-td01-dragonic-star";
+  ai.setLevel("expert",0);
+  const support=unit("bf-h-td01-0006");
+  const host=unit("bf-h-td01-0001");
+  own.hand=[support];
+  const alone=ctx.expertKeep(0,support);
+  own.hand.push(host);
+  const paired=ctx.expertKeep(0,support);
+  assert.ok(paired > alone);
+  enemy.hand=[unit("different")];
+  own.deck.reverse();
+  assert.equal(ctx.expertKeep(0,support),paired);
+});
+
+test("超上級は連携と単騎で攻撃者を二重計上せず、別の二撃で勝つ", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("a",3000,2);
+  own.field.right=unit("b",3000,1);
+  own.field.center=unit("c",3000,2);
+  enemy.life=5;
+  const actions=[
+    {key:"attack:a:left",score:30},
+    {key:"link:a+b:fighter",score:10},
+    {key:"attack:a:fighter",score:9},
+    {key:"attack:c:fighter",score:9}
+  ];
+  assert.equal(ctx.expertPlanAttack(0,actions.slice(0,3)).key,"attack:a:left");
+  assert.equal(ctx.expertPlanAttack(0,actions).key,"link:a+b:fighter");
+  state.turnCount=1;
+  assert.equal(ctx.expertPlanAttack(0,actions).key,"attack:a:left");
+});

@@ -10,6 +10,9 @@ async function run() {
   ctx.__BUDDYFIGHT_TEST__ = true;
   ai.setWaitMs(0);
   ai.ui.firstSelect = {value:"0"};
+  const challenger = process.env.AI_CHALLENGER || "advanced";
+  assert.ok(["advanced","expert"].includes(challenger));
+  const baseline = challenger === "expert" ? "advanced" : "intermediate";
   const decks = api.getDeckProfiles();
   const [start=100, count=2, first=0, end=7, offset=0, pool=end] = process.argv.slice(2).map(Number);
   assert.ok([start,count,first,end,offset,pool].every(Number.isSafeInteger));
@@ -24,8 +27,8 @@ async function run() {
     for(let seed=start; seed<start+count; seed++) {
       for(const seat of [0,1]) {
         ai.setSeats([true,true]);
-        ai.setLevel("intermediate");
-        ai.setLevel("advanced", seat);
+        ai.setLevel(baseline);
+        ai.setLevel(challenger, seat);
         api.newGame({seed});
         const state = api.getState();
         assert.equal(state.firstSeat,0);
@@ -38,7 +41,7 @@ async function run() {
         if(process.env.TRACE_AI) console.log(state.winnerSeat, state.log.slice().reverse().join("\n"));
       }
     }
-    console.log(JSON.stringify({deck,opponent,start,games:count*2,wins:wins[0]+wins[1],bySeat:wins,draws}));
+    console.log(JSON.stringify({challenger,baseline,deck,opponent,start,games:count*2,wins:wins[0]+wins[1],bySeat:wins,draws}));
   }
 }
 run().catch(err=>{console.error(err);process.exitCode=1});

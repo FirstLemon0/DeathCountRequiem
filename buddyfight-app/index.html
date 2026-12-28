@@ -103,6 +103,7 @@
               <option value="beginner">初級</option>
               <option value="intermediate">中級</option>
               <option value="advanced">上級</option>
+              <option value="expert">超上級</option>
             </select>
           </label>
           <label class="deck-picker">
@@ -415,7 +416,7 @@
           "user-api.js"
         ];
         for (var i = 0; i < modules.length; i += 1) {
-          document.write('<script src="' + modules[i] + '?v=' + (['src/14-ability-script.js', 'src/22-ai.js'].includes(modules[i]) ? '20261228c' : ENGINE_VERSION) + '"><\/script>');
+          document.write('<script src="' + modules[i] + '?v=' + (['src/04-cost-resource.js', 'src/14-ability-script.js', 'src/22-ai.js'].includes(modules[i]) ? '20261228d' : ENGINE_VERSION) + '"><\/script>');
         }
       })();
     </script>

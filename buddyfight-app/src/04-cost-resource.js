@@ -2219,6 +2219,7 @@ async function payStructuredCostWithSelectionCore(player, costSteps = [], contex
         forceDialog: true,
         promptSeat: state.players.indexOf(player),
         purpose: "cost",
+        aiLoadSoul: Boolean(context.sourceCard?.keywords?.includes("arrival")),
         ...forcedCostSelectionOption(context), // T2: 効果の途中で払うコストは強制選択（統合時: pt-fix-c の新設選択にも適用）
       });
       if (!selected || selected.length < minimum) {

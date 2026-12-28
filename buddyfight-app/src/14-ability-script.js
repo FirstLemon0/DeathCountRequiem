@@ -3362,6 +3362,7 @@ async function selectZoneForScript(step, context) {
       forceDialog: step.forceDialog !== false,
       // 権威サーバ: コール先の選択はコール主体(context.owner)へ往復させる（未指定だと state.active に誤配送）。
       promptSeat: context.owner,
+      aiCallZone: zoneOwner === context.owner,
       // T2: 宣言前まで巻き戻せる時だけキャンセル可（selectCards と同基準）。それ以外は強制。
       allowCancel: resolutionCancelAllowed(context),
     },
