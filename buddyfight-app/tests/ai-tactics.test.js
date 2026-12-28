@@ -193,6 +193,9 @@ test("超上級が各ワールドの固有効果を実戦で解決する", async
     ["recommend-201609-2",/ガガルガリオス.*コールしました/,402],
     ["recommend-201802-16",/アルヴィドルを捨てました。[\s\S]*レヴァンティンの【起動】/,401],
     ["recommend-201804-8",/ヴィルジェン.*捨てました。[\s\S]*ノーヴァの【起動】[\s\S]*ノーヴァのソウルに入れました/,402],
+    ["recommend-201507-3",/鬼道 桜吹雪で.*の使用を無効化しました/,501],
+    ["recommend-201605-16",/ブレッフェン・ガルドで.*の使用を無効化しました/,503],
+    ["recommend-201802-2",/逆天星竜 ジャックナイフで.*のコールを無効化しました/,502],
   ]) await t.test(id,async () => {
     logs.length=0;
     api.elements.p1DeckSelect.value=api.elements.p2DeckSelect.value=id;
@@ -345,4 +348,98 @@ test("ドロップの条件に合わない除去は温存する", () => {
   assert.equal(targets().length,0);
   own.drop.push(unit("fuel"));
   assert.equal(targets()[0].card,enemy.field.left);
+});
+test("超上級は無効化不能の宣言や支払いで敗北する対抗を見送る", () => {
+  ai.setLevel("expert",1);
+  const spell=unit("draw",0,0,{type:"spell"});
+  const ability={id:"cancel",kind:"spell",timing:["counter"],
+    conditions:[{op:"pendingActionIsOpponent"},{op:"pendingActionKind",kind:"spell"}],
+    cost:[{op:"payLife",amount:2}],effects:[{op:"nullifyPendingAction"}]};
+  const card=unit("cancel",0,0,{type:"spell",abilities:[ability],costs:{cast:ability.cost}});
+  enemy.hand=[card];
+  const counters=[{type:"hand",card,seat:1}];
+  state.phase="main";
+  state.pendingAction={owner:0,responder:1,kind:"spell",card:spell,counterUsed:{0:null,1:null},
+    ability:{kind:"spell",effects:[{op:"draw",amount:2}]}};
+  const pick=()=>ai.chooseCounter(counters,1);
+  enemy.life=8;
+  assert.equal(pick()?.card,card);
+  spell.cannotBeNullified=true;
+  assert.equal(pick(),null);
+  spell.cannotBeNullified=false;
+  enemy.life=2;
+  assert.equal(pick(),null);
+  enemy.life=8;
+  state.pendingAction.nullified=true;
+  assert.equal(pick(),null);
+  state.pendingAction.nullified=false;
+  ai.setLevel("advanced",1);
+  assert.equal(pick(),null);
+});
+
+test("次のチャージで星合体に届く時、素材を残し、致死の盤面なら防御を優先する", () => {
+  ai.setLevel("expert",0);
+  state.deckIds[0]="bf-h-td01-dragonic-star";
+  state.phase="main";
+  const host=unit("bf-h-td01-0001",6000,2,{size:3,costs:{call:[{op:"payGauge",amount:3}]}});
+  const part=unit("bf-h-td01-0006");
+  const spare=unit("spare");
+  own.hand=[host,part,spare];
+  own.gauge=[unit("g1"),unit("g2")];
+  own.life=8;
+  const actions=[{key:"call:"+part.instanceId+":center",score:10}];
+  assert.equal(ctx.expertSetupPlan(0)?.partner,part);
+  assert.equal(ai.pickChargeCard(own),spare);
+  assert.equal(ctx.expertPlanMain(0,actions),null);
+  enemy.field.left=unit("lethal",6000,8);
+  assert.equal(ctx.expertSetupPlan(0),null);
+  assert.equal(ctx.expertPlanMain(0,actions).key,actions[0].key);
+});
+
+test("相手の魔法使用実績と自分の手札から対抗用のゲージを残す", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  state.deckIds[0]="recommend-201605-16";
+  const profile=ai.getDeckProfiles().find(d=>d.id===state.deckIds[0]);
+  const [id]=profile.recipe.find(([id])=>ctx.expertProfile(0).get(id)?.roles.has("nullifyPendingAction"));
+  const guard=unit(id,0,0,{type:"spell",abilities:[{kind:"spell",timing:["counter"],cost:[{op:"payGauge",amount:2}]}]});
+  own.field.left=unit("fighter");
+  own.gauge=[unit("g1"),unit("g2")];
+  own.hand=[guard];
+  enemy.drop=[];
+  assert.equal(ctx.expertCounterReserve(0),0);
+  enemy.drop=[unit("spell1",0,0,{type:"spell"}),unit("spell2",0,0,{type:"spell"})];
+  assert.equal(ctx.expertCounterReserve(0),2);
+  const spend={key:"field:fighter",ability:{cost:[{op:"payGauge",amount:1}]},score:3};
+  assert.equal(ctx.expertPlanMain(0,[spend]),null);
+  enemy.hand=[];
+  assert.equal(ctx.expertCounterReserve(0),2);
+});
+
+test("追加装備の起点を来ターン装備するため、モンスター不在の条件を保つ", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  const sword=unit("blade",5000,2,{type:"item",allowExtraItemEquip:{filter:{}},
+    costs:{equip:[{op:"payGauge",amount:2}]},
+    equipConditions:[{op:"cardCount",controller:"self",pile:"field",filter:{cardType:"monster"},cmp:"lte",amount:0}]});
+  own.gauge=[unit("g1")];
+  own.hand=[sword,unit("body")];
+  const actions=[{key:"call:body:center",score:12}];
+  assert.equal(ctx.expertPlanMain(0,actions),null);
+  own.gauge.push(unit("g2"));
+  assert.equal(ctx.expertPlanMain(0,[...actions,{key:"equip:blade",score:10}]).key,"equip:blade");
+});
+
+test("場の発動条件が満たされない登場時除去を過大評価しない", () => {
+  const card=unit("ninja",4000,1,{abilities:[{kind:"triggered",event:"enter",
+    conditions:[{op:"ownFieldCardExists",filter:{attribute:"忍法"}}],
+    target:{type:"fieldCard",controller:"opponent",filter:{cardType:"monster"}},
+    effects:[{op:"destroy",target:"$target"}]}]});
+  const action={owner:0,kind:"call",card};
+  enemy.field.left=unit("victim");
+  assert.equal(ctx.expertActionThreat(action,1),1);
+  own.field[ctx.firstEmptySetZone(own)]=unit("support",0,0,{type:"spell",attributes:["忍法"]});
+  assert.ok(ctx.expertActionThreat(action,1)>1);
+  enemy.field.left=null;
+  assert.equal(ctx.expertActionThreat(action,1),1);
 });

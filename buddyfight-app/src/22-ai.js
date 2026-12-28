@@ -1452,6 +1452,16 @@ function aiPlanCharge(player) {
     return 2;
   }
   const seat = aiSeatOfPlayer(player);
+  const setup = aiIsExpert(seat) && expertSetupPlan(seat);
+  if (setup) {
+    const spare = hand.filter(c => c !== setup.card && c !== setup.partner && !shields.includes(c) && !expertFinisher(seat,c));
+    if (spare.length) {
+      const cost = c => keep(c) + expertKeep(seat,c);
+      return spare.sort((a,b) => cost(a)-cost(b))[0];
+    }
+    // 残りが素材と最後の防御札だけなら、今のチャージは見送る。
+    return null;
+  }
   if (aiIsExpert(seat) && gauge < 4) {
     // 盾・装備・着任は残し、余剰札をチャージ＆ドローで入れ替える。
     const cycle = hand.filter(c => !shields.includes(c) && c.type !== "item" && !c.keywords?.includes("set") &&
@@ -1879,6 +1889,9 @@ function aiBattleTrick(counters, seat, pending) {
 }
 
 function aiChooseCounter(counters, seat) {
+  if (state.pendingAction && aiIsExpert(seat) && aiAdv(seat,"counter")) {
+    return expertActionCounter(counters,seat,state.pendingAction);
+  }
   const pending = state.pendingAttack;
   if (!pending || pending.defender !== seat) {
     return null; // 行動(pendingAction)への対抗は v1 では見送り
@@ -2027,7 +2040,8 @@ function aiChooseWindowCounter(counters, seat) {
       const ability = aiWithSelected({source:"hand",owner:seat,instanceId:card.instanceId},
         () => findUsableHandAbility(card, {counterOnly:true}));
       if (!ability) return false;
-      if (aiIsExpert(seat) && expertRemovalTargets(seat,card,ability)?.length === 0) return false;
+      if (aiIsExpert(seat) && (expertRemovalTargets(seat,card,ability)?.length === 0 ||
+          aiCardUsesOps(card,["nullifyPendingAction"]))) return false;
       // 被弾前に防御札を空撃ちしない。除去は相手を選べる窓でのみ使う。
       if (aiCardUsesOps(card, ["preventNextDamage","reduceNextDamage","nullifyAttack"])) return false;
       if (ability.target && aiCardUsesOps(card, ["destroy","returnToHand","restTarget"])) {
@@ -2633,6 +2647,8 @@ function expertKeep(seat, card) {
   const pair = [...p.hand,...Object.values(p.field)].some(c =>
     c && c !== card && (role.partners.has(c.id) || plan.get(c.id)?.partners.has(card.id)));
   let value = pair ? 4 : Math.min(2,role.support / 4);
+  if (has("nullifyPendingAction") && !has("chooseBranch") && card.type === "spell" &&
+      p.gauge.length > expertGaugeCost(card.costs?.cast) && !p.hand.some(c => c !== card && c.id === card.id)) value += 4;
   if (has("discardReward") && p.hand.some(c => c !== card && plan.get(c.id)?.roles.has("discardHand"))) value += 7;
   if (card.abilities?.some(a => a.effects?.some(e => e.op === "preventNextDamage" && e.gainLife))) value += 5;
   if (has("equipSelf") && !p.field.item) value += 5;
@@ -2740,8 +2756,10 @@ function expertSelection(entries, options) {
   if (options.aiDiscard || options.purpose === "expertDiscard" || options.purpose === "discardForRemoval") {
     const p = state.players[seat];
     const removal = options.purpose === "discardForRemoval";
+    const setup = state.active === seat && state.phase === "main" ? expertSetupPlan(seat) : null;
     const price = e => {
       const card = e.card;
+      if (card === setup?.card || card === setup?.partner) return 95;
       if (expertDiscardReward(seat,card)) return aiCardUsesOps(card,["draw","putTopDeckToGauge"]) ? -60 : -50;
       if (aiAbilityNullifiesAttack(card) || expertFinisher(seat,card)) return 100;
       const duplicate = p.hand.some(other => other !== card && other.id === card.id);
@@ -2757,6 +2775,10 @@ function expertSelection(entries, options) {
     const attackers = getPendingAttackers();
     const pick = entries.find(e => e.owner === 1-seat && attackers.some(a => a.card === e.card));
     if (pick) return [pick];
+  }
+  if (options.purpose === "branch" && state.pendingAction?.responder === seat && expertIntent?.seat === seat) {
+    const cancel = entries.find(e => e.option?.script?.some(effect => effect.op === "nullifyPendingAction"));
+    if (cancel) return [cancel];
   }
   if (options.purpose === "branch" && state.pendingAttack?.defender === seat) {
     const guard = entries.find(e => e.option?.script?.some(effect => effect.op === "preventNextDamage" && effect.all));
@@ -2854,6 +2876,8 @@ function expertPlanMain(seat, actions) {
   const p = state.players[seat];
   const plan = expertProfile(seat);
   const finish = p.hand.map(c => expertFinisher(seat,c)).find(Boolean) || expertImpactCall(seat);
+  const setup = !finish && expertSetupPlan(seat);
+  const reserve = !finish && !setup ? expertCounterReserve(seat) : 0;
   const available = p.gauge.length - (finish?.gauge || 0);
   const candidates = [];
   for (const action of actions) {
@@ -2867,6 +2891,17 @@ function expertPlanMain(seat, actions) {
     const purpose = call ? "call" : kind === "arrive" ? "arrival" : kind === "use" ? "cast" : kind;
     const costs = action.ability?.cost || card?.costs?.[purpose];
     const gauge = expertGaugeCost(costs);
+    if (role?.roles.has("nullifyPendingAction") && kind === "use" &&
+        action.ability?.script?.some(s => s.op === "chooseBranch") &&
+        !setZones.some(z => state.players[1-seat].field[z])) continue;
+    if (setup && (p.field.center || p.life > 5) && !role?.roles.has("draw")) {
+      if (call && (setup.empty || card === setup.partner ||
+          effectiveSizeSafe(card) + effectiveSizeSafe(setup.card) + getFieldSize(p) > fieldSizeLimit(p))) continue;
+      if (gauge > 0 && !role?.roles.has("putTopDeckToGauge") && !role?.roles.has("destroy")) continue;
+    }
+    // 既に戦える場なら、低優先度の行動で相手ターンの対抗コストを崩さない。
+    if (reserve && gauge > 0 && p.gauge.length - gauge < reserve && action.score < 6 &&
+        !call && !equip && !role?.roles.has("putTopDeckToGauge") && !role?.roles.has("draw")) continue;
     if (kind === "use" && expertRemovalTargets(seat,card,action.ability)?.length === 0) continue;
     if (finish && (gauge > available || (finish.open && slot === "center") ||
         (call && finish.card && !fieldZones.some(z => z !== slot && !p.field[z] && !isCallZoneBlocked(seat,finish.card,z))))) continue;
@@ -2877,6 +2912,7 @@ function expertPlanMain(seat, actions) {
         !hasKeyword(p.field.item,"canAttackWithCenter") && p.life > 3) continue;
     const size = call ? effectiveSizeSafe(card) - (p.field[zone] ? effectiveSizeSafe(p.field[zone]) : 0) : 0;
     let score = action.score;
+    if (equip && card?.allowExtraItemEquip && !p.field.item) score += 12;
     if (equip && !p.field.item && role?.roles.has("equipSelf")) score += 9;
     if (kind === "use" && costs?.some(c => c.op === "discardHand") &&
         p.hand.some(c => c !== card && expertDiscardReward(seat,c))) score += 12;
@@ -2944,4 +2980,130 @@ function expertPlanAttack(seat, actions) {
     }
   }
   return aiPickBestAction(actions);
+}
+
+// 宣言済みの札と公開盤面だけで無効化の価値を見積もる。手札の別能力は
+// usePendingActionCounterCard が実行する先頭の能力以外を候補にしない。
+function expertCanNullify(ability, seat, card) {
+  const cancels = effects => effects?.some(e => e.op === "nullifyPendingAction");
+  return cancels(ability.effects) || cancels(ability.script) ||
+    ability.script?.some(step => step.op === "chooseBranch" && step.options?.some(option =>
+      cancels(option.script) && (!option.condition || checkCondition(option.condition,seat,{owner:seat,card,ability}))));
+}
+
+function expertActionThreat(action, seat) {
+  const {card,kind,ability} = action;
+  if (kind === "impact" || card.type === "impactMonster") return 12;
+  if (kind === "call") {
+    const entry = (card.abilities || []).filter(a => {
+      if (a.event !== "enter") return false;
+      // 登場前に確認できる場の条件だけを見る。相手の手札・山札の内容は参照しない。
+      const blocked = a.conditions?.some(c => c.op === "ownFieldCardExists" &&
+        !checkCondition(c,action.owner,{card,owner:action.owner}) && !matchesCardFilter(card,c.filter || {}));
+      if (blocked) return false;
+      if (a.target?.type === "fieldCard" && a.target.controller === "opponent") {
+        return Object.values(state.players[seat].field).some(c => c && matchesCardFilter(c,a.target.filter || {}));
+      }
+      return true;
+    });
+    return (card.critical || 0) + Math.max(0,...entry.map(aiAbilityPayoff)) +
+      (card.keywords?.includes("doubleAttack") ? 3 : 0);
+  }
+  if (kind === "setSpell") return 5;
+  const effects = ability?.effects || [];
+  if (effects.some(e => e.op === "dealDamage" && e.player === "opponent" &&
+      e.amount >= state.players[seat].life)) return 12;
+  const draw = effects.find(e => e.op === "draw");
+  return aiAbilityPayoff(ability) + (draw?.amount >= 2 ? 3 : 0);
+}
+
+function expertActionCounter(counters,seat,action) {
+  if (!action.card || action.owner !== 1-seat || action.responder !== seat || action.nullified ||
+      action.counterUsed?.[seat] || !counters.length) return null;
+  if (cardCannotBeNullified(action.card,action.owner) || grantedNullifyImmunity(action.card,action.owner) ||
+      (action.kind === "ability" && action.ability?.cannotBeNullified)) return null;
+  const threat = expertActionThreat(action,seat);
+  if (threat < 3) return null;
+  const p = state.players[seat];
+  let best = null;
+  let lowest = Infinity;
+  for (const counter of counters) {
+    const {type,zone,card} = counter;
+    if (type !== "hand" && type !== "field") continue;
+    if (type === "hand" && !aiCardUsesOps(card,["nullifyPendingAction"])) continue;
+    const selected = {source:type,owner:seat,zone,instanceId:card.instanceId};
+    aiWithSelected(selected, () => {
+      const abilities = type === "hand" ? [findUsableHandAbility(card,{counterOnly:true})] :
+        findUsableFieldAbilities(card,seat).filter(isCounterAbility);
+      for (const a of abilities) {
+        if (!a || !expertCanNullify(a,seat,card) || !aiCanPayAbilityCost(p,card,a)) continue;
+        const cost = adjustedAbilityCostSteps(p,card,a);
+        const life = cost.filter(c => c.op === "payLife").reduce((n,c) => n + (c.amount || 1),0);
+        if (life >= p.life) continue;
+        const price = expertGaugeCost(cost) + life * (p.life <= 4 ? 3 : 1) +
+          (cost.some(c => c.op === "discardHand") ? 2 : 0) + (a.limit?.scope === "fight" ? 2 : 0);
+        if (price >= lowest || price > threat) continue;
+        if (price >= 2 && threat <= 3 && p.life > 4 && p.gauge.length <= 2) continue;
+        lowest = price;
+        best = {...counter,expertAbility:a};
+      }
+    });
+  }
+  return best;
+}
+
+// 次のチャージ1回で届く展開を手札から探す。次に引く札や相手の非公開情報には依存しない。
+function expertSetupPlan(seat) {
+  const p = state.players[seat];
+  if (p.life <= 3 || p.hand.length < 2 || state.players[1-seat].life <= 3) return null;
+  const incoming = Object.values(state.players[1-seat].field).reduce((sum,c) =>
+    sum + (c && ["monster","item"].includes(effectiveCardType(c)) ? visibleCritical(c) : 0),0);
+  if (!p.field.center && (incoming >= p.life || (incoming >= 3 && !p.hand.some(aiAbilityNullifiesAttack)))) return null;
+  const plan = expertProfile(seat);
+  for (const card of p.hand) {
+    const item = card.type === "item";
+    if (!item && (card.type !== "monster" || card.cannotCallNormally || card.callStack)) continue;
+    const costs = item ? card.costs?.equip : card.costs?.call;
+    const gauge = expertGaugeCost(costs);
+    if (gauge !== p.gauge.length + 1 || gauge < 2) continue;
+    if (item && card.allowExtraItemEquip && !p.field.item && card.equipConditions?.some(c =>
+        c.op === "cardCount" && c.controller === "self" && c.pile === "field" &&
+        c.filter?.cardType === "monster" && c.cmp === "lte" && c.amount === 0) && !fieldZones.some(z => p.field[z])) {
+      return {card,empty:true};
+    }
+    if (costs.some(c => c.op === "putDropToSoul" && (c.min ?? c.amount ?? 1) >
+        p.drop.filter(other => matchesCardFilter(other,c.filter || {},{owner:seat})).length)) continue;
+    if (item || effectiveSizeSafe(card) > fieldSizeLimit(p) - getFieldSize(p) ||
+        !fieldZones.some(z => !p.field[z] && !isCallZoneBlocked(seat,card,z))) continue;
+    const partner = p.hand.find(other => other !== card &&
+      plan.get(other.id)?.roles.has("moveSelfToTargetSoul") && plan.get(other.id)?.partners.has(card.id));
+    const reward = card.abilities?.some(expertMassRest) && p.hand.find(c => c !== card && expertDiscardReward(seat,c));
+    if (!partner && !reward) continue;
+    // 攻撃参加できる札がなく、待つ間に守れないなら現在の展開を優先する。
+    const guarded = p.field.center || p.hand.some(aiAbilityNullifiesAttack);
+    if (state.phase === "main" && !guarded && !p.field.item &&
+        !fieldZones.some(z => p.field[z]) && incoming > 0) continue;
+    return {card,partner:partner || reward};
+  }
+  return null;
+}
+
+// 相手のドロップと設置から魔法の使用実績を確認。見えていない手札は参照しない。
+function expertCounterReserve(seat) {
+  const p = state.players[seat];
+  if (!p.gauge.length || !p.hand.length || !fieldZones.some(z => p.field[z])) return 0;
+  const enemy = state.players[1-seat];
+  if (!setZones.some(z => enemy.field[z]) && enemy.drop.filter(c => c.type === "spell").length < 2) return 0;
+  const plan = expertProfile(seat);
+  let reserve = Infinity;
+  for (const card of p.hand) {
+    if (card.type !== "spell" || !plan.get(card.id)?.roles.has("nullifyPendingAction")) continue;
+    for (const a of card.abilities || []) {
+      if (!isCounterAbility(a) || a.fromSoulOnly || a.fromFieldOnly ||
+          a.conditions?.some(c => c.op === "pendingActionKind" && c.kind === "call")) continue;
+      const cost = expertGaugeCost(a.cost || card.costs?.cast);
+      if (cost > 0 && cost <= p.gauge.length) reserve = Math.min(reserve,cost);
+    }
+  }
+  return Number.isFinite(reserve) ? reserve : 0;
 }
