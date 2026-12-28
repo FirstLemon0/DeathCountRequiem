@@ -30,7 +30,7 @@ const aiSession = {
   errorCount: 0, // 累計のフォールバック発生数（スモークの「例外ゼロ」検証用）
   privateRandom: { fightKey: null, count: 0 }, // CPU 自身の乱数（aiPrivateRandomInt）の対戦内通し番号
   // 難易度（席別）。"beginner"=v1のカジュアルヒューリスティック（既定・従来と完全同一の判断）、
-  // "advanced"=上級（盤面と打点を読む判断関数群）。判断関数は全て aiIsAdvanced(seat) で分岐し、
+  // "intermediate"=旧上級。共通の判断は aiAdv、追加の上級判断は aiIsAdvanced で分岐し、
   // beginner 側の式には一切触れない＝既存の挙動・テスト・リプレイは不変。
   // 席別なのは「相手ターン中の防御判断（対抗等）はその席の難易度で行う」ため。UIは両席へ同じ値を入れる。
   levels: ["beginner", "beginner"],
@@ -49,11 +49,11 @@ const aiSession = {
   },
 };
 
-const AI_LEVELS = ["beginner", "advanced"];
+const AI_LEVELS = ["beginner", "intermediate", "advanced"];
 
-// 上級判定＋機能フラグ。feature 省略時は難易度だけを見る。
+// 中級以上の判定＋機能フラグ。feature 省略時は難易度だけを見る。
 function aiAdv(seat, feature) {
-  if (!aiIsAdvanced(seat)) {
+  if ((seat !== 0 && seat !== 1) || aiSession.levels[seat] === "beginner") {
     return false;
   }
   return feature ? aiSession.advancedFeatures?.[feature] !== false : true;
@@ -1099,7 +1099,7 @@ function aiEnumerateAttacks(seat, attackerFilter) {
   return actions;
 }
 
-// 上級のみ: 「攻撃するフラッグ」（∞ the Chaos ∞ 等 canAttackAsFlag）での攻撃を列挙する。
+// 中級以上: 「攻撃するフラッグ」（∞ the Chaos ∞ 等 canAttackAsFlag）での攻撃を列挙する。
 // 初級は player.field しか走査しないためフラッグ攻撃を一度も使えない（フラッグは player.flag にあり
 // field の zone ではない）。フラッグ攻撃は連携できず常に単騎宣言＝source:"flag" で選択する（src/07:74 と同経路）。
 function aiEnumerateFlagAttacks(seat) {
@@ -1137,7 +1137,22 @@ function aiEnumerateFlagAttacks(seat) {
 
 // 上級のみ: 連携攻撃（2枚）を列挙する。初級は単騎しか撃たないため、単体では抜けない高防御の壁を
 // 永久に処理できない弱点がある。ver2.05 の連携攻撃は「攻撃力の合計」で判定し、打撃力も合計で入る。
-// 3枚以上の組合せは打点効率が落ちやすい（1体ずつ本体を殴った方が総ダメージが大きい）ので2枚に限定する。
+// 中級は二枚まで。上級は二枚でも突破できない対象に限り三枚連携を検討する。
+function aiLinkAction(seat, group, target, score) {
+  const first = group[0];
+  return {
+    key: "link:" + group.map(slot => slot.card.instanceId).join("+") + ":" + target,
+    score,
+    exec: async () => {
+      aiSetLinkAttackers(seat, group);
+      state.selected = {source:"field", owner:seat, zone:first.zone, instanceId:first.card.instanceId};
+      render();
+      elements.attackTarget.value = target;
+      await attackAction();
+    },
+  };
+}
+
 function aiEnumerateLinkAttacks(seat, singles) {
   const actions = [];
   if (!Array.isArray(singles) || singles.length < 2) {
@@ -1147,44 +1162,44 @@ function aiEnumerateLinkAttacks(seat, singles) {
     return actions; // 先攻1ターン目は連携攻撃できない（src/09 のゲートと同じ前提）
   }
   const opponent = state.players[1 - seat];
+  const advanced = aiIsAdvanced(seat);
+  if (advanced) singles = singles.filter(({ card }) => !linkAttackRestricted(card));
+  const itemDefense = aiOpponentItemDefense(seat);
+  const blocksLink = advanced && itemDefense > 0 && zones.some((zone) => {
+    const card = opponent.field[zone];
+    return activeContinuousEffects(card).some(effect =>
+      effect.op === "fighterCannotBeLinkAttacked" &&
+      checkCardConditions(effect.conditions || [], 1 - seat, { card, zone }));
+  });
   for (let i = 0; i < singles.length; i += 1) {
     for (let j = i + 1; j < singles.length; j += 1) {
       const a = singles[i];
       const b = singles[j];
       // 連携で「合計攻撃力なら破壊できる」相手だけを狙う（単騎で足りるなら連携する意味がない）。
       const combinedPower = (visiblePower(a.card) || 0) + (visiblePower(b.card) || 0);
-      const itemDefense = aiOpponentItemDefense(seat);
       for (const target of a.targets) {
         if (!b.targets.some((t) => t.value === target.value)) continue; // 双方がこの対象を攻撃できること
         if (target.value === "fighter") {
-          // MR19-2: 本体は原則1体ずつ殴った方が総打点が多い。ただし防御力アイテムが壁になっている場合、
-          // 単騎では攻撃力が足りず1点も通らない（ver2.05「防御力未満の攻撃はダメージを与えられません」）。
-          // 連携すれば攻撃力を合算して壁を越えられ、打撃力も合算で入る＝ここだけは連携が正解になる。
-          if (itemDefense <= 0) continue;
-          const soloBreaksA = (visiblePower(a.card) || 0) >= itemDefense;
-          const soloBreaksB = (visiblePower(b.card) || 0) >= itemDefense;
-          if (soloBreaksA || soloBreaksB) continue; // 単騎で越えられるなら連携する意味がない
-          if (combinedPower < itemDefense) continue; // 連携でも越えられない
-          const combinedCritical = (visibleCritical(a.card) || 0) + (visibleCritical(b.card) || 0);
-          let fighterScore = 9 + combinedCritical; // 単騎では0点だった打点がまとめて通る
-          if ((opponent?.life || 0) <= combinedCritical) {
-            fighterScore += 100; // これで決まるなら最優先
+          // 単騎で通る札があっても、もう一枚の打点を加えると勝てる場合がある。
+          if (blocksLink || itemDefense <= 0 || combinedPower < itemDefense) continue;
+          let combined;
+          if (advanced) {
+            const pair = [a, b].map(({ card, zone }) => ({ card, zone, owner: seat }));
+            const solo = pair.map(slot => aiFighterDamage(1 - seat, [slot]));
+            combined = aiFighterDamage(1 - seat, pair);
+            if (combined <= solo[0] + solo[1] || solo.some(damage => damage >= opponent.life)) continue;
+            if (combined < opponent.life && solo.some(damage => damage > 0)) continue;
+          } else {
+            // 中級（旧上級）は二枚とも単騎で通らない場合だけ連携する。
+            if (visiblePower(a.card) >= itemDefense || visiblePower(b.card) >= itemDefense) continue;
+            combined = (visibleCritical(a.card) || 0) + (visibleCritical(b.card) || 0);
           }
-          actions.push({
-            key: `link:${a.card.instanceId}+${b.card.instanceId}:fighter`,
-            score: fighterScore,
-            exec: async () => {
-              aiSetLinkAttackers(seat, [a, b]);
-              state.selected = { source: "field", owner: seat, zone: a.zone, instanceId: a.card.instanceId };
-              render();
-              elements.attackTarget.value = "fighter";
-              await attackAction();
-            },
-          });
+          const fighterScore = 9 + combined + (combined >= opponent.life ? 100 : 0);
+          actions.push(aiLinkAction(seat, [a,b], "fighter", fighterScore));
           continue;
         }
         const defenderCard = opponent?.field?.[target.zone];
-        if (!defenderCard) continue;
+        if (!defenderCard || (advanced && hasKeyword(defenderCard, "cannotBeLinkAttacked"))) continue;
         const defense = visibleDefense(defenderCard) || 0;
         const soloA = (visiblePower(a.card) || 0) >= defense;
         const soloB = (visiblePower(b.card) || 0) >= defense;
@@ -1199,17 +1214,30 @@ function aiEnumerateLinkAttacks(seat, singles) {
         if (hasKeyword(defenderCard, "counterattack")) {
           score -= 1; // 反撃で1体持っていかれる可能性
         }
-        actions.push({
-          key: `link:${a.card.instanceId}+${b.card.instanceId}:${target.value}`,
-          score,
-          exec: async () => {
-            aiSetLinkAttackers(seat, [a, b]);
-            state.selected = { source: "field", owner: seat, zone: a.zone, instanceId: a.card.instanceId };
-            render();
-            elements.attackTarget.value = target.value;
-            await attackAction();
-          },
-        });
+        actions.push(aiLinkAction(seat, [a,b], target.value, score));
+      }
+    }
+  }
+  // 三枚目を加えないと突破不能な対象だけを調べる。
+  if (advanced && singles.length >= 3) {
+    for (let i = 0; i < singles.length - 2; i++) {
+      for (let j = i + 1; j < singles.length - 1; j++) {
+        for (const last of singles.slice(j + 1)) {
+          const group = [singles[i], singles[j], last];
+          const powers = group.map(slot => visiblePower(slot.card));
+          const total = powers.reduce((a,b) => a+b, 0);
+          for (const {value} of group[0].targets) {
+            if (!group.every(slot => slot.targets.some(t => t.value === value))) continue;
+            const face = value === "fighter";
+            const wall = opponent.field[value];
+            if (face ? blocksLink : !wall || hasKeyword(wall, "cannotBeLinkAttacked")) continue;
+            const defense = face ? itemDefense : visibleDefense(wall);
+            if (total < defense || total - Math.min(...powers) >= defense) continue;
+            const damage = face ? aiFighterDamage(1-seat, group.map(slot => ({...slot,owner:seat}))) : 0;
+            const score = face ? (damage >= opponent.life ? 110 : 8 + damage) : value === "center" ? 9 : 4;
+            actions.push(aiLinkAction(seat, group, value, score));
+          }
+        }
       }
     }
   }
@@ -1370,15 +1398,48 @@ function aiCanLethalThisTurn(seat) {
   return aiRemainingCritical(seat) >= opponent.life;
 }
 
+// 上級は場と手札を合わせて考える。装備の重複や出せない大型から交換する。
+function aiPlanCharge(player) {
+  const hand = player.hand;
+  const gauge = player.gauge.length;
+  const hasWeapon = Boolean(player.field.item);
+  const shields = hand.filter(aiAbilityNullifiesAttack);
+  const free = fieldSizeLimit(player) - getFieldSize(player);
+  function keep(card) {
+    if (shields.includes(card)) return shields.length === 1 ? 50 : 5;
+    if (card.type === "item") {
+      if (!card.canEquipAsExtraItem && !card.allowExtraItemEquip && hand.some(other =>
+          other.type === "item" && other !== card && cardValue(other) >= cardValue(card))) return 1;
+      if (hasWeapon && !card.canEquipAsExtraItem && !card.allowExtraItemEquip &&
+          cardValue(card) <= cardValue(player.field.item)) return -1;
+      return 9 + (card.critical || 0);
+    }
+    if (card.type === "monster") {
+      const size = effectiveSizeSafe(card);
+      const extra = hasKeyword(card, "doubleAttack") || hasKeyword(card, "soulguard") ||
+        aiCardUsesOps(card, ["destroy", "draw", "destroySelected"]) ? 5 : 0;
+      return 3 + cardValue(card) / 4 - size + extra + (size > free ? -3 : 0);
+    }
+    if (card.type === "impact") return gauge >= 3 && !player.field.center ? 6 : 1;
+    if (aiCardUsesOps(card, ["putTopDeckToGauge"]) && gauge < 2) return 5;
+    if (aiCardUsesOps(card, ["preventNextDamage","reduceNextDamage","preventAllDamageThisTurn"])) return 8;
+    if (aiCardUsesOps(card, ["draw","destroy","destroySelected","searchDeckToHand","returnToHand","modifyStats"])) return 7;
+    return 2;
+  }
+  const ranked = hand.map(card => ({card, value:keep(card)})).sort((a,b) => a.value - b.value);
+  if (ranked[0].value >= 50 || (ranked[0].value >= 4 && gauge >= 3) || (gauge >= 2 && hand.length <= 2 && ranked[0].value > 2)) return null;
+  return ranked[0].card;
+}
+
 function aiPickChargeCard(player) {
   if (!player.hand.length) return null;
   if (aiAdv(aiSeatOfPlayer(player), "charge")) {
+    if (aiIsAdvanced(aiSeatOfPlayer(player))) return aiPlanCharge(player);
     // 上級: ゲージは行動力。枯渇（0〜1）なら手札が薄くても必ず作り、十分（5以上）なら手札を温存する。
     const gauge = player.gauge.length;
     const hand = player.hand.length;
     if (gauge >= 5 && hand <= 5) return null; // 十分あるので手札を残す
     if (gauge >= 3 && hand <= 3) return null; // 手札が薄いので温存（初級と同じ判断を包含）
-    // 捨てるのは「一番仕事をしない札」。同値なら重い（サイズが大きく出しにくい）札から。
     return [...player.hand].sort(
       (a, b) => cardValue(a) - cardValue(b) || effectiveSizeSafe(b) - effectiveSizeSafe(a),
     )[0];
@@ -1412,6 +1473,27 @@ function aiScoreCall(seat, card, zone, options) {
     score = 4 + cardValue(card) / 10;
   }
   if (aiAdv(seat, "call")) {
+    if (aiIsAdvanced(seat) && !options.stack) {
+      // 武器を振れる左右を先に埋める。最後の一枠で武器を止めるくらいなら次ターンへ残す。
+      const weapon = player.field.item;
+      const critical = visibleCritical(card) || 0;
+      const size = effectiveSizeSafe(card);
+      if (zone === "center" && !player.field.center && weapon &&
+          visibleCritical(weapon) >= 2 && !hasKeyword(weapon, "canAttackWithCenter")) {
+        const hasShield = player.hand.some(aiAbilityNullifiesAttack);
+        const preferWeapon = visiblePower(weapon) >= 4000 || player.life >= 8;
+        const durable = visibleDefense(card) >= 6000 || hasKeyword(card, "soulguard");
+        if (hasShield || (preferWeapon && player.life > 3 && !durable)) return 0;
+      }
+      score += critical * 2 - size * 2;
+      if (hasKeyword(card,"lifeLink")) score -= 2;
+      if (hasKeyword(card,"move") && zone !== "center") score += 3;
+      if (zone === "center") score += Math.min(9, visibleDefense(card) / 900);
+      if (hasKeyword(card, "soulguard")) score += 4;
+      if (hasKeyword(card, "doubleAttack")) score += 8;
+      if (hasKeyword(card, "penetrate")) score += 3;
+      if (aiCardUsesOps(card, ["destroy", "destroySelected", "draw"])) score += 3;
+    }
     // 上級: センターは「相手の本体攻撃を止める壁」。空いている＝直接殴られる状態なので、
     // ライフが減っているほど、また相手の打点が高いほど、埋める価値が跳ね上がる。
     if (zone === "center" && !player.field.center) {
@@ -1497,6 +1579,7 @@ function aiScoreEquip(seat, card) {
   if ((player?.life || 0) <= 4 && defense > 0) {
     score += 2;
   }
+  if (aiIsAdvanced(seat) && !current && critical > 0) score += 50;
   return score;
 }
 
@@ -1527,6 +1610,15 @@ function aiScoreArrival(seat, card) {
 
 function aiScoreHandUse(seat, card, ability) {
   if (card.type === "impact") return 0; // 必殺技はファイナルフェイズ（aiFinalStep）で
+  if (aiIsAdvanced(seat) && card.type === "spell" && aiCardUsesOps(card, ["draw"]) &&
+      !aiCardUsesOps(card, ["discardAllHand"])) return 20;
+  if (aiIsAdvanced(seat) && card.type === "spell" && ability?.target?.type === "fieldCard" &&
+      aiCardUsesOps(card, ["destroy","returnToHand"])) {
+    const targets = aiWithSelected({source:"hand", owner:seat, instanceId:card.instanceId},
+      () => effectTargetCandidates(card));
+    if (!targets.some(target => target.owner !== seat)) return 0;
+    return 14;
+  }
   if (card.type === "spell") return 2;
   return 3; // 搭乗/変身など手札起動
 }
@@ -1613,6 +1705,33 @@ function aiOpponentItemDefense(seat) {
   return best;
 }
 
+// 本体への攻撃で、防御装備と打点上限を適用した後の見込み。任意の軽減・対抗は含めない。
+function aiFighterDamage(defender, attackers, pending = { defender, targetType: "fighter" }) {
+  const armor = getPendingBattleTargetInfo(pending);
+  const power = attackers.reduce((sum, slot) => sum + visiblePower(slot.card), 0);
+  if (armor && power < visibleDefense(armor.card)) return 0;
+  const critical = attackers.reduce((sum, slot) => sum + visibleCritical(slot.card), 0);
+  const resist = applicableAttackResistances(attackers).filter(e => e.effects?.includes("reduce"));
+  return applyAttackDamageReceivedCaps(pending, attackers, critical, resist);
+}
+
+// 今の攻撃に参加した札はレスト前でも除外する。追撃は公開された場の単騎攻撃だけを見積もる。
+function aiFollowUpDamage(seat, spent) {
+  if (state.turnCount === 1 || (state.pendingAttack?.phase || state.phase) !== "attack") return 0;
+  const player = state.players[seat];
+  let total = 0;
+  for (const zone of [...Object.keys(player.field), "flag"]) {
+    const card = zone === "flag" ? player.flag : player.field[zone];
+    if (!card || card.used || spent.includes(card)) continue;
+    if (!["monster","item","flag"].includes(effectiveCardType(card))) continue;
+    const slot = { owner: seat, zone, card };
+    if (canDeclareAttack(slot) && canAttackTargetValue(slot, "fighter")) {
+      total += aiFighterDamage(1 - seat, [slot]);
+    }
+  }
+  return total;
+}
+
 function aiScoreAttack(seat, card, target) {
   const opponent = state.players[1 - seat];
   if (target.value === "fighter") {
@@ -1627,7 +1746,10 @@ function aiScoreAttack(seat, card, target) {
       }
       score -= 6; // 初級・誘発持ちでも「通らない攻撃」は後回しにする
     }
-    if (opponent.life <= visibleCritical(card)) {
+    const dealt = aiIsAdvanced(seat) && aiAdv(seat, "attackLethal")
+      ? aiFighterDamage(1 - seat, [{owner:seat, zone:findFieldCardSlot(card)?.zone || "flag", card}])
+      : visibleCritical(card);
+    if (opponent.life <= dealt) {
       score += 100; // 致死チェック: この一撃で決まるなら最優先（Q5）
     }
     return score;
@@ -1647,7 +1769,9 @@ function aiScoreAttack(seat, card, target) {
     // ver2.05 では相手センターにモンスターが居る限り原則ファイターを攻撃できないので、
     // センター破壊は単なるトレードではなく「この後の全打点を通す鍵」になる。
     if (target.zone === "center" && destroys) {
-      const opened = aiRemainingCritical(seat) - (visibleCritical(card) || 0); // この攻撃を使った後に残る打点
+      const opened = aiIsAdvanced(seat)
+        ? aiFollowUpDamage(seat, [card]) + (hasKeyword(card, "penetrate") ? visibleCritical(card) : 0)
+        : aiRemainingCritical(seat) - (visibleCritical(card) || 0);
       score += 4; // センターをどかす価値
       if (opened >= (opponent?.life || 0) && aiAdv(seat, "attackLethal")) {
         score += 100; // センターを割れば残りの攻撃で削り切れる＝実質リーサル。最優先。
@@ -1669,6 +1793,10 @@ function aiScoreAttack(seat, card, target) {
         return 0;
       }
     }
+    if (aiIsAdvanced(seat) && destroys && target.zone !== "center" &&
+        opponent.life > aiFollowUpDamage(seat, []) && opponent.life > 3) {
+      score += 6 + (visibleCritical(defenderCard) || 0) - (visibleCritical(card) || 0);
+    }
     // 価値の高い相手を優先的に処理（cardValue の差分で重み付け）。
     score += Math.max(0, cardValue(defenderCard) - cardValue(card)) / 5;
   }
@@ -1677,21 +1805,55 @@ function aiScoreAttack(seat, card, target) {
 
 // pending への対抗判断（Q5: 明白な対抗のみ）。
 // 自分が防御側の攻撃に対し、致死/大打点 or 主力破壊なら nullifyAttack 系シールドを切る。
+// 破壊・バウンスで攻撃者を除くか、防御上昇で味方を残せる場合は盾を温存。
+function aiBattleTrick(counters, seat, pending) {
+  const attackers = getPendingAttackers();
+  const power = attackers.reduce((n,a) => n + visiblePower(a.card), 0);
+  const defender = getPendingBattleTargetInfo(pending)?.card;
+  if (defender && visibleDefense(defender) > power) return null;
+  for (const counter of counters) {
+    if (counter.type !== "hand" || !counter.card.instanceId) continue;
+    const card = counter.card;
+    const ability = aiWithSelected({source:"hand",owner:seat,instanceId:card.instanceId},
+      () => findUsableHandAbility(card, {counterOnly:true}));
+    if (pending.targetType === "fighter" && aiFighterDamage(seat, attackers, pending) >= 2 &&
+        ability?.effects?.some(effect => ["preventNextDamage", "reduceNextDamage", "preventAllDamageThisTurn"].includes(effect.op))) return counter;
+    if (!ability?.target) continue;
+    const targets = targetCandidatesFromSpecForOwner(ability.target, seat, {card,ability});
+    for (const effect of ability.effects || []) {
+      if (effect.target !== "$target") continue;
+      if (effect.op === "modifyStats" && defender && power < visibleDefense(defender) + (effect.defense || 0) &&
+          targets.some(t => t.card === defender)) return counter;
+      if (["destroy","returnToHand"].includes(effect.op) &&
+          targets.some(t => t.owner !== seat && attackers.some(a => a.card === t.card))) return counter;
+    }
+  }
+  return null;
+}
+
 function aiChooseCounter(counters, seat) {
   const pending = state.pendingAttack;
   if (!pending || pending.defender !== seat) {
     return null; // 行動(pendingAction)への対抗は v1 では見送り
   }
+  if (aiIsAdvanced(seat) && aiAdv(seat, "counter") && !state.pendingAction) {
+    const trick = aiBattleTrick(counters, seat, pending);
+    if (trick) return trick;
+  }
   const shields = counters.filter((counter) => counter.type === "hand" && aiAbilityNullifiesAttack(counter.card));
   if (!shields.length) {
     return null;
   }
-  const attackerCards = (pending.attackers || [])
-    .map((slot) => state.players[slot.owner]?.field?.[slot.zone])
-    .filter(Boolean);
-  const damage = attackerCards.reduce((sum, attacker) => sum + visibleCritical(attacker), 0);
+  const advanced = aiIsAdvanced(seat) && aiAdv(seat, "counter");
+  const attackers = advanced ? getPendingAttackers() : (pending.attackers || []);
+  const attackerCards = attackers.map(slot => advanced ? slot.card :
+    state.players[slot.owner]?.field?.[slot.zone]).filter(Boolean);
   const power = attackerCards.reduce((sum, attacker) => sum + visiblePower(attacker), 0);
   if (pending.targetType === "fighter") {
+    const damage = advanced ? aiFighterDamage(seat, attackers, pending)
+      : attackerCards.reduce((sum, attacker) => sum + visibleCritical(attacker), 0);
+    if (advanced && damage <= 0) return null;
+    if (advanced && damage > 0 && (pending.winOnFighterDamage || damage >= 3 || shields.length > 1)) return shields[0];
     const life = state.players[seat].life;
     if (damage >= life || (life <= 5 && damage >= 3)) {
       return shields[0]; // 致死 or 危険域の大打点はシールド
@@ -1699,7 +1861,7 @@ function aiChooseCounter(counters, seat) {
     if (aiAdv(seat, "counter")) {
       // 上級: 「このターン中に受けうる総打点」で判断する。今の1発では死ななくても、
       // 相手にまだ攻撃者が残っていて合計が致死なら、ここで止めないと負ける。
-      const stillComing = aiRemainingCritical(1 - seat); // 未行動の攻撃者ぶん
+      const stillComing = advanced ? aiFollowUpDamage(1 - seat, attackerCards) : aiRemainingCritical(1 - seat); // 未行動の攻撃者ぶん
       if (damage + stillComing >= life) {
         return shields[0];
       }
@@ -1713,19 +1875,22 @@ function aiChooseCounter(counters, seat) {
     }
     return null;
   }
-  const targetCard = state.players[pending.targetOwner]?.field?.[pending.targetZone];
+  const targetCard = advanced ? pendingAttackTargetCard(pending) : state.players[pending.targetOwner]?.field?.[pending.targetZone];
   if (targetCard && power >= visibleDefense(targetCard) && cardValue(targetCard) >= 8) {
     return shields[0]; // 主力が破壊される攻撃はシールド
   }
   if (aiAdv(seat, "counter") && targetCard && power >= visibleDefense(targetCard)) {
-    // 上級: センターを失うと本体が丸裸になる。壁が最後の1枚なら価値が低くても守る。
-    const isCenter = pending.targetZone === "center";
-    const otherBlockers = fieldZones.filter(
-      (zone) => zone !== pending.targetZone && state.players[seat]?.field?.[zone],
-    ).length;
-    const life = state.players[seat].life;
-    if (isCenter && otherBlockers === 0 && aiRemainingCritical(1 - seat) >= life) {
-      return shields[0];
+    // 左右の味方は本体への攻撃を遮らない。センター破壊時の貫通も加味する。
+    if (pending.targetZone === "center") {
+      if (!advanced) {
+        const other = fieldZones.some(zone => zone !== "center" && state.players[seat].field[zone]);
+        return !other && aiRemainingCritical(1 - seat) >= state.players[seat].life ? shields[0] : null;
+      }
+      const pierce = attackerCards.reduce((sum, card) =>
+        sum + (hasKeyword(card, "penetrate") ? visibleCritical(card) : 0), 0);
+      if (pierce + aiFollowUpDamage(1 - seat, attackerCards) >= state.players[seat].life) {
+        return shields[0];
+      }
     }
   }
   return null;
@@ -1772,6 +1937,20 @@ function aiAbilityNullifiesAttack(card) {
 // 応答窓（被ダメ時など）への対抗判断。条件を満たして使えるなら使う
 // （インデュア等の資源系。窓ごとに1回だけ判断されるため連打はしない）。
 function aiChooseWindowCounter(counters, seat) {
+  if (aiIsAdvanced(seat)) {
+    counters = counters.filter(({card}) => {
+      const ability = aiWithSelected({source:"hand",owner:seat,instanceId:card.instanceId},
+        () => findUsableHandAbility(card, {counterOnly:true}));
+      if (!ability) return false;
+      // 被弾前に防御札を空撃ちしない。除去は相手を選べる窓でのみ使う。
+      if (aiCardUsesOps(card, ["preventNextDamage","reduceNextDamage","nullifyAttack"])) return false;
+      if (ability.target && aiCardUsesOps(card, ["destroy","returnToHand","restTarget"])) {
+        return targetCandidatesFromSpecForOwner(ability.target,seat,{card,ability})
+          .some(t=>t.owner!==seat && (!aiCardUsesOps(card,["restTarget"]) || (!t.card.used && seat!==state.active)));
+      }
+      return true;
+    });
+  }
   if (aiAdv(seat, "counter") && counters.length > 1) {
     // 上級: 窓に複数あるなら「一番軽い（失うものが少ない）」ものから切る。
     // cardValue が低い＝手札としての価値が低い札を先に消費して、強い札を温存する。
@@ -1822,6 +2001,10 @@ function aiInferScriptSelectPurpose(step, context) {
         return targetsOpponent ? "hostile" : "cost";
       case "moveSelected":
       case "moveSelectedGroup": {
+        if (next.discard && step.from === "hand" && steps.slice(i+1).some(op =>
+          op.op === "selectCards" && op.controller === "opponent" && op.from === "field" &&
+          op.maxFrom?.source === "selectedCount" && op.maxFrom.var === varKey &&
+          steps.some(effect => effect.op === "destroySelected" && effect.var === op.var))) return "discardForRemoval";
         const to = next.to || "";
         if (to === "hand") {
           return targetsOpponent ? "hostile" : "search";
@@ -1839,10 +2022,32 @@ function aiInferScriptSelectPurpose(step, context) {
 // - cost: 最小価値を差し出す ／ hostile: 相手の最大の脅威を最大数 ／ friendly/search: 最大価値
 // - declare/branch: 先頭 ／ rps: ランダム ／ タグ無し: 必須なら先頭min枚・任意は辞退
 function aiChooseSelection(normalized, options) {
+  if (aiIsAdvanced(options.promptSeat) && Array.isArray(options.aiTargetEffects)) {
+    const effects = options.aiTargetEffects.filter(effect => effect.target === "$target");
+    const hostile = effects.some(e => ["destroy","returnToHand","restTarget","putTargetToGauge"].includes(e.op));
+    const boost = effects.some(e => e.op === "modifyStats" && (e.defense > 0 || e.power > 0 || e.critical > 0));
+    if (hostile || boost) {
+      const owner = hostile ? 1 - options.promptSeat : options.promptSeat;
+      const choices = normalized.filter(t => t.owner === owner);
+      const attackers = getPendingAttackers();
+      const score = t => aiEntryValue(t) + (t.zone === "center" ? 10 : 0) +
+        (attackers.some(a => a.zone === t.zone && a.owner === owner) ? 100 : 0);
+      if (choices.length) return choices.sort((a,b) => score(b) - score(a)).slice(0,1);
+      if (options.allowCancel) return null;
+    }
+  }
   const purpose = options.purpose;
   const byValueAsc = () => [...normalized].sort((a, b) => aiEntryValue(a) - aiEntryValue(b));
   const byValueDesc = () => [...normalized].sort((a, b) => aiEntryValue(b) - aiEntryValue(a));
   switch (purpose) {
+    case "discardForRemoval":
+      if (aiIsAdvanced(options.promptSeat)) {
+        const enemy = state.players[1 - options.promptSeat];
+        const count = Object.values(enemy.field).filter(Boolean).length;
+        return byValueAsc().filter(e => !aiAbilityNullifiesAttack(e.card)).slice(0, Math.min(count, options.max));
+      }
+      // 中級以下は従来の任意コスト選択を使う。
+      // falls through
     case "cost":
       if (options.min <= 0) {
         // 「〜まで」型の任意枚数コストは0枚で支払う（最小価値）。以前は allowCancel 時に null＝キャンセルを返し、
@@ -1943,7 +2148,7 @@ function aiDecideConfirm(owner, message, options) {
 const aiUi = {
   modeSelect: null,
   firstSelect: null,
-  levelSelect: null, // CPUの強さ（初級/上級）
+  levelSelect: null, // CPUの強さ（初級/中級/上級）
   restoreRandomDeck: [false, false], // 席ごと: 今回の新規ゲームで「（ランダム）」を実デッキへ展開したか
   prevDeck: [null, null], // 席ごと: CPUモード有効化前にユーザーが選んでいたデッキ（オフ時に復元する）
 };
@@ -1998,7 +2203,7 @@ function aiRefreshSeatsFromUi() {
   aiSession.seats = aiSeatsForMode(aiUi.modeSelect.value);
 }
 
-// CPUの強さ（初級/上級）をUIから取り込む。未設置のページ/ヘッドレスでは既定(初級)のまま。
+// CPUの強さ（初級/中級/上級）をUIから取り込む。未設置のページ/ヘッドレスでは既定(初級)のまま。
 function aiRefreshLevelFromUi() {
   if (aiUi.levelSelect && aiUi.levelSelect.value) {
     aiSetLevel(aiUi.levelSelect.value);
@@ -2008,7 +2213,8 @@ function aiRefreshLevelFromUi() {
 function aiApplyUiLevel() {
   aiRefreshLevelFromUi();
   if (Array.isArray(state?.players)) {
-    addLog(aiIsAdvanced(1) || aiIsAdvanced(0) ? "CPUの強さ: 上級（盤面と打点を読みます）。" : "CPUの強さ: 初級。");
+    const names = { beginner: "初級", intermediate: "中級", advanced: "上級" };
+    addLog("CPUの強さ: " + names[aiSession.levels[1]]);
     render();
   }
 }
@@ -2137,6 +2343,19 @@ function aiSetupUi() {
   if (!modeSelect || typeof modeSelect.addEventListener !== "function") {
     return; // このページにCPU UIは無い（play.html 等）
   }
+  const speed = document.querySelector("#cpuSpeedSelect");
+  if (speed?.addEventListener) {
+    const applySpeed = () => {
+      aiSession.waitMs = [150, 500, 1000].includes(Number(speed.value)) ? Number(speed.value) : 500;
+    };
+    try { speed.value = localStorage.getItem("bf-cpu-speed") || "500"; } catch {}
+    if (!speed.value) speed.value = "500";
+    applySpeed();
+    speed.addEventListener("change", () => {
+      applySpeed();
+      try { localStorage.setItem("bf-cpu-speed", speed.value); } catch {}
+    });
+  }
   aiUi.modeSelect = modeSelect;
   aiUi.firstSelect = document.querySelector("#cpuFirstSeat");
   modeSelect.addEventListener("change", aiApplyUiMode);
@@ -2160,7 +2379,7 @@ globalThis.__buddyfightAiApi = {
   setWaitMs(ms) {
     aiSession.waitMs = Number(ms) || 0;
   },
-  // CPUの強さ: "beginner"(既定・従来と同一判断) / "advanced"(上級)
+  // CPUの強さ: "beginner"(既定・従来と同一判断) / "intermediate"(旧上級) / "advanced"(上級)
   setLevel: (level, seat) => aiSetLevel(level, seat),
   setAdvancedFeatures: (features) => {
     aiSession.advancedFeatures = {

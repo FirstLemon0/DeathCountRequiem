@@ -6,6 +6,8 @@
   "main": "server/authoritative-server.js",
   "scripts": {
     "test": "node tests/run-all.js",
+    "test:ai": "node --test tests/ai-tactics.test.js",
+    "bench:ai": "node tests/ai-matchup.js",
     "test:quick": "node tests/run-all.js --quick",
     "start": "node server/authoritative-server.js --host 0.0.0.0",
     "start:auth": "node server/authoritative-server.js --host 0.0.0.0",

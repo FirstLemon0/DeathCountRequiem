@@ -328,6 +328,8 @@ async function chooseAbilityTargetDetailed(card, ability, owner, options = {}) {
   // 自分のカードしか無ければ選ばない）、自分側だけの対象は friendly。upTo 無しは従来どおり1枚必須（purpose 未指定）。
   const upTo = Boolean(ability.target?.upTo);
   const selected = await chooseCardEntries(candidates, {
+    // ローカルCPUの対象評価専用。サーバの問い合わせには付与しない。
+    ...(typeof isAiSeat === "function" && isAiSeat(owner) ? { aiTargetEffects: ability.effects } : {}),
     title: `${card.name}の対象`,
     lead: upTo ? "効果の対象にするカードを選んでください（選ばなくてもよい）。" : "効果の対象にするカードを選んでください。",
     min: upTo ? 0 : 1,
