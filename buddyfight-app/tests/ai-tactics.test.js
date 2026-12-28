@@ -454,7 +454,7 @@ test("超上級の先読みはセンター突破後の二撃を残し、実盤�
   const actions=ai.enumerateAttacks(0);
   const prior=actions.find(a=>a.key==="attack:ace:center");
   assert.ok(prior);
-  prior.score=100;
+  prior.score=Math.max(...actions.map(a=>a.score))+1;
   const before=JSON.stringify(state);
   assert.equal(ctx.expertPlanAttack(0,actions).key,"attack:breaker:center");
   assert.equal(JSON.stringify(state),before);
@@ -636,4 +636,102 @@ test("メイン先読みは相手の公開打点で致死になるライフ支�
   assert.equal(ctx.expertPlanMain(0,actions),null);
   own.field.center=unit("wall");
   assert.equal(ctx.expertPlanMain(0,actions),actions[0]);
+});
+
+test("超上級だけが多回攻撃の残りを盾の判断に含める", () => {
+  enemy.life=6;
+  own.field.left=unit("multi",5000,2,{used:true,keywords:["tripleAttack"]});
+  state.active=0;
+  state.attacksThisTurn=1;
+  assert.equal(defend(),null);
+  ai.setLevel("expert",1);
+  assert.equal(defend(),shield);
+  own.field.left.tripleAttackStandCount=1;
+  assert.equal(defend(),null);
+  own.field.left.tripleAttackStandCount=0;
+  own.field.left.cannotStandThisTurn=true;
+  assert.equal(defend(),null);
+});
+
+test("フェイズ終了対抗は最初のダメージとライフコストを受けられるときだけ選ぶ", () => {
+  ai.setLevel("expert",1);
+  state.active=0;
+  state.attacksThisTurn=1;
+  const end=unit("end",0,0,{type:"spell",abilities:[{kind:"spell",timing:["counter"],
+    conditions:[{op:"isFirstBattleEndWindow"}],cost:[{op:"payLife",amount:2}],
+    effects:[{op:"endAttackPhase"}]}]});
+  enemy.hand=[end];
+  enemy.life=6;
+  own.field.left=unit("a",5000,2,{used:true});
+  own.field.right=unit("b",5000,2,{keywords:["doubleAttack"]});
+  defend();
+  const counter={type:"hand",card:end,seat:1};
+  assert.equal(ai.chooseCounter([counter],1),counter);
+  enemy.life=4;
+  assert.equal(ai.chooseCounter([counter],1),null);
+  enemy.life=6;
+  own.field.right.used=true;
+  assert.equal(ai.chooseCounter([counter],1),null);
+});
+
+test("必殺重ねコールのために補充するゲージを読み、ライフリンク死は避ける", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  own.gauge=[unit("g1"),unit("g2"),unit("g3")];
+  const base=unit("base",4000,2,{attributes:["魔王"],keywords:["lifeLink2"],size:3,
+    costs:{call:[{op:"payGauge",amount:2}]},abilities:[{kind:"triggered",event:"enter",
+    effects:[{op:"moveGaugeToDeckAndShuffle"},{op:"putTopDeckToGauge",amount:3}]}]});
+  const finish=unit("finish",6000,3,{type:"impactMonster",size:3,callStack:{filter:{attribute:"魔王"}},
+    costs:{call:[{op:"payGauge",amount:3}]}});
+  own.hand=[base,finish,unit("rival",4000,2,{size:3})];
+  const actions=[{key:"call:base:center",score:10},{key:"call:rival:center",score:16}];
+  assert.equal(ctx.expertPlanMain(0,actions),actions[0]);
+  own.life=2;
+  assert.equal(ctx.expertPlanMain(0,actions),actions[1]);
+  own.field.center=base;
+  assert.ok(ctx.aiScoreCall(0,finish,"center",{stack:true})<0);
+});
+
+test("全体破壊の前に捨て札誘発を使い切らず、優勢な盤面なら起動を見送る", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  own.field.set=unit("wipe",0,0,{type:"spell"});
+  const reward=unit("reward",2000,1,{abilities:[{kind:"triggered",event:"discardedFromHand",
+    effects:[{op:"draw",amount:1}]}]});
+  own.hand=[reward];
+  enemy.hand=[];
+  enemy.field.left=unit("threat");
+  const reset={key:"field:wipe::clear",score:3,ability:{effects:[
+    {op:"discardAllHand",player:"self"},{op:"discardAllHand",player:"opponent"},{op:"destroy",scope:"all"}
+  ]}};
+  assert.equal(ctx.expertPlanMain(0,[reset,{key:"call:reward:left",score:20}]),reset);
+  own.field.left=unit("ace",6000,4);
+  enemy.life=4;
+  assert.equal(ctx.expertPlanMain(0,[reset]),null);
+});
+
+test("超上級は空の場に出せる最後の1枚をチャージせず、山札切れを避ける", () => {
+  ai.setLevel("expert",0);
+  state.phase="charge";
+  own.gauge=[];
+  const caller=unit("sole");
+  own.hand=[caller];
+  assert.equal(ai.pickChargeCard(own),null);
+  const spare=unit("spare",0,0,{type:"spell"});
+  own.hand.push(spare);
+  caller.costs={call:[{op:"payGauge",amount:1}]};
+  assert.equal(ai.pickChargeCard(own),spare);
+  own.deck=[unit("last")];
+  assert.equal(ai.pickChargeCard(own),null);
+});
+
+test("先攻の攻撃済みターンはファイナルで追加攻撃を宣言しない", () => {
+  ai.setLevel("expert",0);
+  state.phase="final";
+  state.turnCount=1;
+  state.attacksThisTurn=1;
+  own.field.left=unit("finisher",6000,3,{type:"impactMonster"});
+  assert.equal(ai.enumerateAttacks(0).length,0);
+  state.turnCount=2;
+  assert.ok(ai.enumerateAttacks(0).length);
 });

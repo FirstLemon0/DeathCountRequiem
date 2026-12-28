@@ -1081,6 +1081,7 @@ function aiCallAction(seat, card, zone, options) {
 }
 
 function aiEnumerateAttacks(seat, attackerFilter) {
+  if (aiIsExpert(seat) && state.turnCount===1 && state.attacksThisTurn>=1) return [];
   const player = state.players[seat];
   const actions = [];
   const singles = []; // 上級の連携攻撃列挙で再利用する「単騎で攻撃できるカード」
@@ -1424,6 +1425,27 @@ function aiCanLethalThisTurn(seat) {
 }
 
 // 上級は場と手札を合わせて考える。装備の重複や出せない大型から交換する。
+// チャージ後に選べる通常コールを数え、唯一の展開札をゲージに置かない。
+// 山札上のカードは仮定せず、現状のゲージで既に出せるならチャージ見送りも可。
+function expertOnlyCall(seat) {
+  const p=state.players[seat];
+  if (fieldZones.some(z=>p.field[z]) || p.field.item || state.phase!=="charge") return null;
+  let only=null;
+  for (const card of p.hand) {
+    if (card.type!=="monster" || card.cannotCallNormally || card.callStack ||
+        effectiveSizeSafe(card)>fieldSizeLimit(p) || !aiCallDeclarable(seat,card)) continue;
+    const cost=cardCostSteps(p,card,"call");
+    const steps=cost.exists ? cost.steps : legacyCostToSteps(p,card,"call");
+    if (steps.some(c=>!["payGauge","payLife","putTopDeckToSoul"].includes(c.op)) ||
+        steps.some(c=>c.op==="payLife" && c.amount>=p.life)) continue;
+    const gauge=expertGaugeCost(steps);
+    if (gauge>p.gauge.length+Number(p.hand.length>1)) continue;
+    if (only) return null;
+    only={card,gauge};
+  }
+  return only;
+}
+
 function aiPlanCharge(player) {
   const hand = player.hand;
   const gauge = player.gauge.length;
@@ -1452,6 +1474,7 @@ function aiPlanCharge(player) {
     return 2;
   }
   const seat = aiSeatOfPlayer(player);
+  if (aiIsExpert(seat) && player.deck.length<=1) return null;
   const setup = aiIsExpert(seat) && expertSetupPlan(seat);
   if (setup) {
     const spare = hand.filter(c => c !== setup.card && c !== setup.partner && !shields.includes(c) && !expertFinisher(seat,c));
@@ -1462,16 +1485,17 @@ function aiPlanCharge(player) {
     // 残りが素材と最後の防御札だけなら、今のチャージは見送る。
     return null;
   }
+  const only=aiIsExpert(seat) && expertOnlyCall(seat);
   if (aiIsExpert(seat) && gauge < 4) {
     // 盾・装備・着任は残し、余剰札をチャージ＆ドローで入れ替える。
-    const cycle = hand.filter(c => !shields.includes(c) && c.type !== "item" && !c.keywords?.includes("set") &&
+    const cycle = hand.filter(c => c!==only?.card && !shields.includes(c) && c.type !== "item" && !c.keywords?.includes("set") &&
       !c.keywords?.includes("arrival") && !expertFinisher(seat,c)).map(card => ({
         card, value:cardValue(card) + 2 * expertKeep(seat,card) + (card.type === "impact" && gauge >= 3 ? 12 : 0)
       })).sort((a,b) => a.value-b.value);
     if (cycle.length && (gauge < 3 || cycle[0].value < 10)) return cycle[0].card;
   }
   const ranked = hand.map(card => {
-    let value = keep(card);
+    let value = card===only?.card ? 60 : keep(card);
     if (aiIsExpert(seat)) value += expertFinisher(seat,card) ? 50 : expertKeep(seat,card);
     return {card, value};
   }).sort((a,b) => a.value - b.value);
@@ -1520,6 +1544,7 @@ function aiScoreCall(seat, card, zone, options) {
     score += 2; // ライフ+1 のぶんバディコールを優先
   }
   if (options.stack) {
+    if (aiIsExpert(seat) && expertStackLifeCost(seat,player.field[zone])>=player.life) return -1;
     score = 4 + cardValue(card) / 10;
   }
   if (aiAdv(seat, "call")) {
@@ -1768,18 +1793,22 @@ function aiFighterDamage(defender, attackers, pending = { defender, targetType: 
   return applyAttackDamageReceivedCaps(pending, attackers, critical, resist);
 }
 
-// 今の攻撃に参加した札はレスト前でも除外する。追撃は公開された場の単騎攻撃だけを見積もる。
-function aiFollowUpDamage(seat, spent) {
+// 公開された場の単騎追撃。超上級は現在の攻撃で消費する1回を引いて再スタンド分も数える。
+function aiFollowUpDamage(seat, spent, evaluatingSeat=seat) {
   if (state.turnCount === 1 || (state.pendingAttack?.phase || state.phase) !== "attack") return 0;
   const player = state.players[seat];
   let total = 0;
   for (const zone of [...Object.keys(player.field), "flag"]) {
     const card = zone === "flag" ? player.flag : player.field[zone];
-    if (!card || card.used || spent.includes(card)) continue;
+    if (!card || (aiIsExpert(evaluatingSeat) && isFaceHiddenCard(card))) continue;
+    const current = spent.includes(card);
+    if (card.used && !current) continue;
+    const swings = (aiIsExpert(evaluatingSeat) ? expertRemainingStrikes(card) : 1) - Number(current);
+    if (swings<=0) continue;
     if (!["monster","item","flag"].includes(effectiveCardType(card))) continue;
     const slot = { owner: seat, zone, card };
     if (canDeclareAttack(slot) && canAttackTargetValue(slot, "fighter")) {
-      total += aiFighterDamage(1 - seat, [slot]);
+      total += swings * aiFighterDamage(1 - seat, [slot]);
     }
   }
   return total;
@@ -1888,6 +1917,35 @@ function aiBattleTrick(counters, seat, pending) {
   return null;
 }
 
+// 「1回目のバトル終了時」には既に当該攻撃のダメージを受ける。ライフ支払い後も
+// 生存し、後続を止める方が盾1枚より有利な場合にだけフェイズを終える。
+function expertEndAttack(counters,seat,pending) {
+  if (pending.winOnFighterDamage || pending.phase==="final" || state.turnCount===1) return null;
+  const p=state.players[seat];
+  for (const counter of counters) {
+    const {card}=counter;
+    if (counter.type!=="hand" || !card.instanceId || !aiCardUsesOps(card,["endAttackPhase"])) continue;
+    const a=aiWithSelected({source:"hand",owner:seat,instanceId:card.instanceId},
+      ()=>findUsableHandAbility(card,{counterOnly:true}));
+    if (!a?.effects?.some(e=>e.op==="endAttackPhase") || !aiCanPayAbilityCost(p,card,a)) continue;
+    const attackers=getPendingAttackers();
+    const cost=adjustedAbilityCostSteps(p,card,a).reduce((v,s)=>v+(s.op==="payLife" ? s.amount : 0),0);
+    let damage=0;
+    if (pending.targetType==="fighter") damage=aiFighterDamage(seat,attackers,pending);
+    else if (p.field.center) {
+      const center=p.field.center;
+      if (pending.targetZone!=="center" || canUseSoulguard(center) ||
+          attackers.reduce((v,x)=>v+visiblePower(x.card),0)<visibleDefense(center)) continue;
+      damage=attackers.reduce((v,x)=>v+(hasKeyword(x.card,"penetrate") ? visibleCritical(x.card) : 0),0);
+    }
+    if (damage+cost>=p.life) continue;
+    const after=aiFollowUpDamage(1-seat,attackers.map(x=>x.card),seat);
+    const shield=counters.some(x=>x.type==="hand" && aiAbilityNullifiesAttack(x.card));
+    if (after>cost && (!shield || after>cost+damage) && (after+damage>=p.life || after>=cost+2)) return counter;
+  }
+  return null;
+}
+
 function aiChooseCounter(counters, seat) {
   if (state.pendingAction && aiIsExpert(seat) && aiAdv(seat,"counter")) {
     return expertActionCounter(counters,seat,state.pendingAction);
@@ -1897,6 +1955,8 @@ function aiChooseCounter(counters, seat) {
     return null; // 行動(pendingAction)への対抗は v1 では見送り
   }
   if (aiIsAdvanced(seat) && aiAdv(seat, "counter") && !state.pendingAction) {
+    const end=aiIsExpert(seat) && expertEndAttack(counters,seat,pending);
+    if (end) return end;
     const trick = aiBattleTrick(counters, seat, pending);
     if (trick) return trick;
     if (aiIsExpert(seat)) {
@@ -1959,7 +2019,7 @@ function aiChooseCounter(counters, seat) {
     if (aiAdv(seat, "counter")) {
       // 上級: 「このターン中に受けうる総打点」で判断する。今の1発では死ななくても、
       // 相手にまだ攻撃者が残っていて合計が致死なら、ここで止めないと負ける。
-      const stillComing = advanced ? aiFollowUpDamage(1 - seat, attackerCards) : aiRemainingCritical(1 - seat); // 未行動の攻撃者ぶん
+      const stillComing = advanced ? aiFollowUpDamage(1 - seat, attackerCards, seat) : aiRemainingCritical(1 - seat); // 未行動の攻撃者ぶん
       if (damage + stillComing >= life) {
         return shields[0];
       }
@@ -1986,7 +2046,7 @@ function aiChooseCounter(counters, seat) {
       }
       const pierce = attackerCards.reduce((sum, card) =>
         sum + (hasKeyword(card, "penetrate") ? visibleCritical(card) : 0), 0);
-      if (pierce + aiFollowUpDamage(1 - seat, attackerCards) >= state.players[seat].life) {
+      if (pierce + aiFollowUpDamage(1 - seat, attackerCards, seat) >= state.players[seat].life) {
         return shields[0];
       }
     }
@@ -2649,12 +2709,18 @@ function expertKeep(seat, card) {
   let value = pair ? 4 : Math.min(2,role.support / 4);
   if (has("nullifyPendingAction") && !has("chooseBranch") && card.type === "spell" &&
       p.gauge.length > expertGaugeCost(card.costs?.cast) && !p.hand.some(c => c !== card && c.id === card.id)) value += 4;
-  if (has("discardReward") && p.hand.some(c => c !== card && plan.get(c.id)?.roles.has("discardHand"))) value += 7;
+  if (has("discardReward") && (p.hand.some(c => c !== card && plan.get(c.id)?.roles.has("discardHand")) ||
+      setZones.some(z=>plan.get(p.field[z]?.id)?.roles.has("discardAllHand")))) value += 7;
   if (card.abilities?.some(a => a.effects?.some(e => e.op === "preventNextDamage" && e.gainLife))) value += 5;
   if (has("equipSelf") && !p.field.item) value += 5;
   if (card.cannotCallNormally && card.keywords?.includes("tripleAttack") && p.field.item) value += 8;
   if (card.keywords?.includes("set") && !setZones.some(z => p.field[z]?.name === card.name)) value += 7;
   if (has("finish") && state.players[1-seat].life <= 5) value += 5;
+  if (has("endAttackPhase") && p.life>3 && p.gauge.length>=2) {
+    const hits=fieldZones.map(z=>state.players[1-seat].field[z]).filter(c=>c && !isFaceHiddenCard(c))
+      .flatMap(c=>Array(1+(hasKeyword(c,"doubleAttack") ? 1 : 0)).fill(visibleCritical(c)));
+    if (hits.length && hits.reduce((sum,n)=>sum+n,0)-Math.max(...hits)>2) value+=7;
+  }
   if (has("searchDeckToHand") || has("draw")) value += 2;
   if (has("putTopDeckToGauge") && p.gauge.length < 3) value += 2;
   return value;
@@ -2882,6 +2948,81 @@ function expertRemainingStrikes(card) {
   return count;
 }
 
+// 登場時に確定するゲージの入れ替えと、手札からのサイズ0追加コール。
+// 対象・条件・任意コストのある誘発は実解決まで保留する。
+function expertEntryPlan(card) {
+  let refresh=null, deploy=null;
+  for (const a of card.abilities || []) {
+    if (a.event!=="enter" || a.kind!=="triggered" || a.conditions?.length || a.cost?.length ||
+        a.optional || a.target || a.limit) continue;
+    const [back,charge]=a.effects || [];
+    if (a.effects?.length===2 && back.op==="moveGaugeToDeckAndShuffle" &&
+        charge.op==="putTopDeckToGauge" && Number.isInteger(charge.amount) &&
+        !back.conditions?.length && !charge.conditions?.length) refresh=charge.amount;
+    const [pick,call]=a.script || [];
+    if (a.script?.length===2 && pick.op==="selectCards" && pick.from==="hand" &&
+        pick.controller==="self" && pick.max===1 && call.op==="callSelectedToEmptyZones" &&
+        call.var===pick.var && !call.payCost && call.grantConditionalSize?.unconditional &&
+        call.grantConditionalSize.size===0) deploy={filter:pick.filter || {},zones:call.zones || fieldZones};
+  }
+  return {refresh,deploy};
+}
+
+function expertStackLifeCost(seat,base) {
+  if (!base || state.suppressLifeLinkThisTurn?.[seat] || isAbilitiesNullified(base) ||
+      isLifeLinkNullifiedBy(base,seat)) return 0;
+  return hasInstantLifeLink(base) ? Infinity : lifeLinkAmount(base);
+}
+
+function expertStackMatches(base,stack) {
+  if (!base || !stack) return false;
+  return (!stack.nameIncludes || base.name.includes(stack.nameIncludes)) &&
+    (!stack.attribute || base.attributes?.includes(stack.attribute)) &&
+    (!stack.attributeIn?.length || stack.attributeIn.some(a=>base.attributes?.includes(a))) &&
+    (!stack.filter || matchesCardFilter(base,stack.filter));
+}
+
+// 双方の手札と場を失う起動。相手の捨て札誘発は予測せず、公開枚数と自分の再展開だけを評価する。
+function expertResetPlan(seat,candidates) {
+  const p=state.players[seat], enemy=state.players[1-seat];
+  for (const c of candidates) {
+    const effects=c.action.ability?.effects || [];
+    if (c.kind!=="field" || c.gauge>p.gauge.length ||
+        !effects.some(e=>e.op==="destroy" && e.scope==="all" && !e.filter && !e.conditions?.length) ||
+        !["self","opponent"].every(player=>effects.some(e=>e.op==="discardAllHand" && e.player===player))) continue;
+    const own=Object.values(p.field).filter(v=>v && v!==c.card);
+    const opposing=Object.values(enemy.field).filter(Boolean);
+    const ready=own.filter(v=>!v.used && v.type==="monster").reduce((s,v)=>s+visibleCritical(v),0);
+    const lethal=!enemy.field.center && ready>=enemy.life;
+    let gauge=p.gauge.length-c.gauge, life=p.life, free=fieldSizeLimit(p), draw=0, bodies=0;
+    for (const card of p.hand) {
+      if (!expertDiscardReward(seat,card)) continue;
+      for (const a of card.abilities.filter(a=>a.event==="discardedFromHand" && !a.conditions?.length)) {
+        for (const e of a.effects || []) {
+          if (e.op==="draw" && !e.conditions?.length) draw+=e.amount || 1;
+          if (e.op==="putTopDeckToGauge" && !e.conditions?.length) gauge+=e.amount || 1;
+        }
+        const steps=a.script || [];
+        if (!steps.some(s=>s.op==="callSelected") || !steps.some(s=>s.op==="selectCards" &&
+            s.from==="drop" && s.filter?.name===card.name)) continue;
+        const cost=steps.find(s=>s.op==="payCost")?.cost || [];
+        const pay=expertGaugeCost(cost), hp=cost.filter(s=>s.op==="payLife").reduce((sum,s)=>sum+s.amount,0);
+        if (gauge<pay || life<=hp || free<card.size || bodies>=fieldZones.length) continue;
+        gauge-=pay;
+        life-=hp;
+        free-=card.size;
+        bodies++;
+      }
+    }
+    const balance=opposing.length+enemy.hand.length-own.length-p.hand.length+2*draw+3*bodies;
+    if (!lethal && (balance>=2 || (balance>=0 && (bodies || draw)) ||
+        (p.life<=3 && opposing.length>own.length))) return c.action;
+    // 不利な交換を避けて次ターンの選択肢に残す。
+    c.score=0;
+  }
+  return null;
+}
+
 // 実際に選べる初手と、展開後だけ可能になる仮の手を分離する。
 // ドローは枚数だけを加算し、未知のカードには行動を割り当てない。
 function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
@@ -2921,6 +3062,10 @@ function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
   }
   function describe(c) {
     const a = c.action.ability;
+    const entry = c.slot && fieldZones.includes(c.slot) && c.card && expertEntryPlan(c.card);
+    const allies = entry?.deploy && p.hand.filter(card=>card!==c.card && card.type==="monster" &&
+      matchesCardFilter(card,entry.deploy.filter,{owner:seat}) && canCallCardNow(seat,card,{from:"hand"}))
+      .sort((a,b)=>cardValue(b)-cardValue(a));
     const sacrifice = c.slot && expertSingleSacrifice(c.card) &&
       expertCallCostChoices(p,c.card).sort((a,b)=>aiEntryValue(a)-aiEntryValue(b))[0]?.zone;
     const effects = a?.effects?.length ? a.effects : a?.script || [];
@@ -2928,7 +3073,7 @@ function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
     const costs = c.costs || [];
     const limit = a && c.card && normalizedAbilityLimit(a);
     const limitKey = limit?.scope === "turn" ? abilityLimitKey(c.card,a,limit) : null;
-    return {...c, limitKey, summons:dropCalls(c,a), sacrifice, soulCost:total(costs,"discardSoul"), unit:c.card && unit(c.card), fusion, filter:a?.target?.filter || {},
+    return {...c, entry, allies, limitKey, summons:dropCalls(c,a), sacrifice, soulCost:total(costs,"discardSoul"), unit:c.card && unit(c.card), fusion, filter:a?.target?.filter || {},
       mill:total(costs,"moveTopDeckToDrop")+total(costs,"putTopDeckToDrop")+total(effects,"moveTopDeckToDrop"), rest:costs.some(s => s.op === "restSource"), discard:total(costs,"discardHand"),
       lifeCost:total(costs,"payLife"), lifeGain:total(effects.filter(e=>e.player !== "opponent"),"gainLife"),
       draw:total(effects,"draw"), charge:total(effects,"putTopDeckToGauge"),
@@ -2936,7 +3081,47 @@ function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
   }
   const roots = [...candidates].sort((a,b)=>b.score-a.score).slice(0,10).map(describe);
   if (!roots.length) return null;
+  // 必殺モンスターはメインの行動には含めず、終了盤面からファイナルの重ね先と追加コールを評価。
+  const finishers=[];
+  if (allowUnlock && !state.impactMonsterCallsThisTurn?.[seat]) for (const card of p.hand) {
+    if (card.type!=="impactMonster" || !card.callStack || card.cannotCallNormally ||
+        card.callConditions?.length || !aiCallDeclarable(seat,card)) continue;
+    const costs=cardCostSteps(p,card,"call").steps;
+    if (costs.some(c=>c.op!=="payGauge")) continue;
+    const slots=fieldZones.filter(z=>!isCallZoneBlocked(seat,card,z));
+    const plan=describe({card,slot:slots[0],action:{},costs});
+    finishers.push({...plan,slots,gauge:expertGaugeCost(costs)});
+  }
+  function finalValue(b) {
+    let value=0;
+    for (const f of finishers) {
+      if (!b.known || b.gauge<f.gauge || b.spent.includes(f.unit.id)) continue;
+      const base=f.slots.find(z=>expertStackMatches(b.field[z]?.card,f.card.callStack) &&
+          b.free+b.field[z].size>=f.unit.size && expertStackLifeCost(seat,b.field[z].card)<b.life);
+      if (!base) continue;
+      const ally=b.known>=2 && f.allies?.find(card=>!b.spent.includes(card.instanceId) &&
+          f.entry.deploy.zones.some(z=>!b.field[z] && !isCallZoneBlocked(seat,card,z)));
+      value=Math.max(value,6+f.unit.critical+(ally ? 9+unit(ally).critical : 0));
+    }
+    return value;
+  }
   const follow = [...roots];
+  // 登場時のゲージ補充後、同じ枠に重ねる手順も候補にする。
+  if (allowUnlock && roots.some(c=>c.entry?.refresh!=null)) {
+    for (const card of p.hand) {
+      if (!card.callStack || card.callConditions?.length || card.cannotCallNormally ||
+          card.type!=="monster" || !aiCallDeclarable(seat,card)) continue;
+      const costs=cardCostSteps(p,card,"call").steps;
+      if (costs.some(s=>s.op!=="payGauge")) continue;
+      const gauge=expertGaugeCost(costs);
+      for (const slot of fieldZones) {
+        if (field[slot] || isCallZoneBlocked(seat,card,slot) ||
+            !roots.some(c=>c.slot===slot && c.entry?.refresh>=gauge && expertStackMatches(c.card,card.callStack))) continue;
+        follow.push(describe({kind:"call-stack",id:card.instanceId,card,slot,gauge,costs,
+          score:4+cardValue(card)/10,action:{key:"call-stack:"+card.instanceId+":"+slot}}));
+      }
+    }
+  }
   // ゲージ不足・満員で列挙されなかった単純な通常コールを再評価する。
   if (allowUnlock && roots.some(c=>c.charge || c.fusion || c.card?.abilities?.some(a=>
       a.effects?.some(e=>e.op === "moveSelfToTargetSoul" || e.op === "putTopDeckToGauge")))) {
@@ -3006,14 +3191,33 @@ function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
     }
     if (c.slot && c.unit) {
       const old = b.field[c.slot];
-      if (old && b.line.length && old !== field[c.slot]) return;
+      if (old && b.line.length && old !== field[c.slot] && c.kind!=="call-stack") return;
       if (!isItemZone(c.slot)) {
         if (old && c.kind !== "call-stack" && !c.card.callStack) return;
-        if (!old && c.kind === "call-stack") return;
+        if (c.kind==="call-stack" && !expertStackMatches(old?.card,c.card.callStack)) return;
+        if (c.kind==="call-stack") {
+          n.life-=expertStackLifeCost(seat,old.card);
+          if (n.life<=0) return;
+        }
         n.free += (old?.size || 0)-c.unit.size;
         if (n.free<0 && b.line.length) return;
       }
-      n.field[c.slot] = {...c.unit,soul:c.unit.soul+Number(!!old && !isItemZone(c.slot))};
+      n.field[c.slot] = {...c.unit,soul:c.unit.soul+(c.kind==="call-stack" ? 1+old.soul : 0)};
+      if (c.entry?.refresh!=null) {
+        n.deck+=n.gauge-c.entry.refresh;
+        n.gauge=c.entry.refresh;
+      }
+      if (c.allies && n.known>0) {
+        const ally=c.allies.find(card=>!n.spent.includes(card.instanceId));
+        const zone=ally && c.entry.deploy.zones.find(z=>!n.field[z] && !isCallZoneBlocked(seat,ally,z));
+        if (zone) {
+          n.field[zone]={...unit(ally),size:0};
+          n.spent=[...n.spent,ally.instanceId];
+          n.known--;
+          n.hand--;
+          n.score+=(8+unit(ally).critical)*0.65**b.line.length;
+        }
+      }
     }
     if (active && (c.rest || c.soulCost)) {
       const u = b.field[source];
@@ -3074,7 +3278,7 @@ function expertMainForecast(seat, candidates, available, reserve, allowUnlock) {
     const center = b.field.center;
     const danger = incoming>=b.life && !center;
     const lethal = damage>=foe.life;
-    let value = b.score + Math.min(foe.life,damage)*0.6;
+    let value = b.score + Math.min(foe.life,damage)*0.6 + finalValue(b);
     if (lethal) value+=foe.hand.length ? 12 : 24;
     if (!lethal && danger) value-=10;
     if (!lethal && b.gauge<reserve) value-=6;
@@ -3175,7 +3379,9 @@ function expertPlanMain(seat, actions) {
     }
     candidates.push({action,id,slot,gauge,kind,card,costs,score});
   }
-  const result = expertMainForecast(seat,candidates,available,reserve,!finish && !setup);
+  const reset=expertResetPlan(seat,candidates);
+  if (reset) return reset;
+  const result = expertMainForecast(seat,candidates.filter(c=>c.score>0),available,reserve,!finish && !setup);
   return result?.action || null;
 }
 
