@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ja">
+<html data-theme="dark" lang="ja">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>バディファイト リプレイ再生</title>
+    <title>リプレイ</title>
     <link rel="stylesheet" href="styles.css?v=20261016c" />
     <!-- スマホ対戦画面の書体（数字=Oxanium・本文=BIZ UDPゴシック）。PC幅では使わない（media で限定・swap）。 -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -92,6 +92,8 @@
       // ドロップ起動の橋渡しフックを no-op にして盤面を書き換えさせない（閲覧専用。手札/場のメニューは src/20 側で抑止）。
       window.__onDropAbilityActivate = function () {};
     </script>
+    <link rel="stylesheet" href="studio.css?v=1" />
+    <script defer src="studio.js?v=1"></script>
   </head>
   <body class="bf-game">
     <div class="rotate-notice" role="alert">
@@ -101,7 +103,7 @@
     <main class="app-shell">
       <header class="topbar">
         <div>
-          <p class="eyebrow">対戦リプレイ</p>
+          <p class="eyebrow">DEATH COUNT REQUIEM</p>
           <h1>バディファイト リプレイ再生</h1>
         </div>
         <div class="toolbar" aria-label="ゲーム操作">

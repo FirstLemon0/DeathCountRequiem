@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ja">
+<html data-theme="dark" lang="ja">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>デッキ構築 - バディファイト試作アプリ</title>
+    <title>デッキ構築 - バディファイト</title>
     <link rel="stylesheet" href="styles.css?v=20261016c" />
     <script>
       // テーマbootstrap(描画前にdata-themeを確定しFOUC回避)。3画面共通。
@@ -38,12 +38,14 @@
       })();
     </script>
     <link rel="stylesheet" href="builder.css?v=20260710b" />
+    <link rel="stylesheet" href="studio.css?v=1" />
+    <script defer src="studio.js?v=1"></script>
   </head>
   <body>
     <main class="app-shell builder-shell">
       <header class="topbar">
         <div>
-          <p class="eyebrow">デッキ構築ツール</p>
+          <p class="eyebrow">DEATH COUNT REQUIEM</p>
           <h1>デッキ構築</h1>
         </div>
         <div class="toolbar" aria-label="画面操作">
@@ -91,7 +93,7 @@
             <select id="buddySelect"></select>
           </label>
           <div class="deck-stats" id="deckStats"></div>
-          <div class="validation-list" id="validationList"></div>
+          <details class="validation-details"><summary>デッキチェック</summary><div class="validation-list" id="validationList"></div></details>
         </section>
 
         <section class="builder-panel search-panel" aria-label="カード検索">
@@ -150,7 +152,7 @@
     <!-- deck-code.js: BFD1 共有コードの encode/decode/validate（サーバと共通）。builder.js より前に読み込み、
          builder.js は自前の重複実装を廃してこのグローバル関数を使う（一本化）。 -->
     <script src="deck-code.js?v=20261008b"></script>
-    <script src="builder.js?v=20261008b"></script>
+    <script src="builder.js?v=20261228"></script>
     <script src="deck-picker.js?v=20261008a"></script>
     <script src="user-api.js?v=20260710b"></script>
   </body>

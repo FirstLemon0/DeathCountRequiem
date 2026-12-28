@@ -1459,7 +1459,7 @@
   if (preRoom) $("lobbyRoomInput").value = preRoom;
   restoreAndConnect(preRoom).then((restored) => {
     if (!restored) {
-      setStatus("未接続。デッキを選び、部屋作成 か 参加 してください（このページは権威サーバ経由で開いてください）。");
+      setStatus("対戦ルーム");
     }
   });
 })();

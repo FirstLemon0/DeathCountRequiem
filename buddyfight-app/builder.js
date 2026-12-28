@@ -79,7 +79,8 @@ async function initializeBuilder() {
     updateDeckSnapshot();
     mountBuilderAccount();
     // U5: 共有URLの読込結果（成功/失敗理由）は「準備完了」で上書きせず最後に出す。
-    setStatus(deckFromUrlMessage || "準備完了");
+    if (deckFromUrlMessage) setStatus(deckFromUrlMessage);
+    else elements.builderStatus.textContent = "";
   } catch (error) {
     setStatus(`読込失敗: ${error.message}`);
   }

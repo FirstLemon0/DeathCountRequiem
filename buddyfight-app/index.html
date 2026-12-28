@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ja">
+<html data-theme="dark" lang="ja">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>バディファイト試作アプリ</title>
+    <title>バディファイト</title>
     <link rel="stylesheet" href="styles.css?v=20261016c" />
     <!-- スマホ対戦画面の書体（数字=Oxanium・本文=BIZ UDPゴシック）。PC幅では使わない（media で限定・swap）。 -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -56,8 +56,10 @@
         document.addEventListener("DOMContentLoaded", window.updateThemeToggleIcon);
       })();
     </script>
+    <link rel="stylesheet" href="studio.css?v=1" />
+    <script defer src="studio.js?v=1"></script>
   </head>
-  <body class="bf-game">
+  <body class="bf-game arena">
     <div class="rotate-notice" role="alert">
       <p class="rotate-notice-main">縦向きにしてください</p>
       <p class="rotate-notice-sub">スマホの対戦画面は縦向き専用です</p>
@@ -65,9 +67,15 @@
     <main class="app-shell">
       <header class="topbar">
         <div>
-          <p class="eyebrow">ローカル対戦プロトタイプ</p>
-          <h1>バディファイト試作アプリ</h1>
+          <p class="eyebrow">DEATH COUNT REQUIEM</p>
+          <h1>バディファイト</h1>
         </div>
+        <nav class="arena-nav">
+          <a href="builder.html">デッキ構築</a>
+          <a href="gallery.html">カード図鑑</a>
+          <a href="play.html">ネット対戦</a>
+          <button class="nav-toggle" aria-expanded="false" onclick="bfToggleBodyClass('nav-open', '.nav-toggle')">☰　メニュー</button>
+        </nav>
         <div class="toolbar" aria-label="ゲーム操作">
           <button type="button" id="themeToggle" class="theme-toggle" onclick="toggleTheme()" aria-label="テーマ切替">☀️</button>
           <button type="button" class="mobile-only nav-toggle" aria-expanded="false" onclick="bfToggleBodyClass('nav-open', '.nav-toggle')" aria-label="メニュー">☰</button>
@@ -122,16 +130,7 @@
 
       <div id="toast" role="status" aria-live="polite" aria-hidden="true"></div>
 
-      <dialog id="coachDialog" aria-label="操作ガイド">
-        <h2>かんたん操作ガイド</h2>
-        <ul>
-          <li><strong>カードをタップ</strong>＝操作（使う / コール / 攻撃）</li>
-          <li><strong>長押し</strong>＝カードの詳細を表示</li>
-          <li><strong>光るマスをタップ</strong>＝攻撃 / 効果の対象を選ぶ</li>
-          <li><strong>下のボタン</strong>＝フェイズを進める / ターン終了</li>
-        </ul>
-        <button type="button" class="coach-close" id="coachCloseButton">はじめる</button>
-      </dialog>
+
 
       <section class="status-strip" aria-label="ターン状況" role="status" aria-live="polite">
         <div class="turn-card">
@@ -181,7 +180,7 @@
         <section class="action-panel" aria-label="操作">
           <div class="dock-tools mobile-only">
             <button type="button" class="nav-toggle dock-menu" aria-expanded="false" aria-label="メニュー" onclick="bfToggleBodyClass('nav-open', '.nav-toggle')"><span class="dock-icon" aria-hidden="true">☰</span><span class="dock-tool-label">メニュー</span></button>
-            <button type="button" class="log-toggle dock-log" aria-expanded="false" aria-label="ログを開く" onclick="bfToggleBodyClass('log-open', '.log-toggle')"><span class="dock-log-head">ログ ・ 直前</span><span class="dock-log-line" id="dockLogLine"></span></button>
+            <button type="button" class="log-toggle dock-log" aria-expanded="false" aria-label="ログを開く" onclick="bfToggleBodyClass('log-open', '.log-toggle')"><span class="dock-log-head">ログ</span><span class="dock-log-line" id="dockLogLine"></span></button>
           </div>
           <div class="action-grid">
             <button id="drawButton" type="button">ドロー</button>
@@ -189,7 +188,7 @@
             <button id="mainPhaseButton" type="button">メインへ</button>
             <button id="castButton" type="button">使用 / 装備</button>
             <button id="resolveAttackButton" type="button">攻撃解決</button>
-            <button id="counterHandButton" type="button">攻防手札切替</button>
+            <button id="counterHandButton" type="button">手札切替</button>
             <button id="attackPhaseButton" type="button">アタックへ</button>
             <button id="linkToggleButton" type="button">連携に追加</button>
             <button id="finalPhaseButton" type="button">ファイナルへ</button>
@@ -249,6 +248,7 @@
       <!-- スマホ: 対抗窓・選択はこの行（手札とドックの間）に差し込む。PC では display:contents（従来の固定表示のまま）。 -->
       <div id="dockSlot" class="dock-slot"></div>
 
+      <button class="art-view" type="button" aria-label="カードを拡大" disabled><img alt="" hidden /><span></span></button>
       <section class="log-panel" aria-label="対戦ログ">
         <h2>ログ</h2>
         <ol id="logList" aria-live="polite" aria-relevant="additions" aria-atomic="false"></ol>
@@ -258,7 +258,7 @@
     <dialog id="rulesDialog">
       <div class="dialog-content">
         <header>
-          <h2>試作ルール</h2>
+          <h2>ルール</h2>
           <button id="closeRulesButton" type="button" title="閉じる">閉じる</button>
         </header>
         <ul>
@@ -268,14 +268,10 @@
           <li>メイン、アタック、ファイナル、ターン終了の順に進行します。</li>
           <li>先攻1ターン目に行える攻撃は1回までです。</li>
           <li>攻撃中の【対抗】は、2018年6月以前の裁定に合わせて各ファイター1回までに制限しています。</li>
-          <li>TD01「強ドラ」をベースに、同じ構築のデッキを2つ用意しています。</li>
-          <li>カードデータとデッキレシピはJSONに分離し、追加パックに備えて効果・コスト・条件を拡張しやすい形にしています。</li>
-          <li>逆天、着任、ソウルガードは追加カード側から利用できる処理として用意しています。</li>
           <li>手札を1枚選んで「チャージ&ドロー」を押すと、ゲージに置いて1枚引きます。</li>
           <li>モンスターは空いているレフト / センター / ライトへコールできます。</li>
           <li>センターにモンスターがいる間、そのプレイヤー本体は攻撃されません。</li>
           <li>防御力を持つアイテムを装備しているファイターへの攻撃は、そのアイテムとのバトルとしても扱います。攻撃力が防御力未満ならダメージを受けず、防御力以上なら合計打撃力分のダメージを受けます。</li>
-          <li>フレーバーテキストは未収録です。カード効果は公式テキストの内容に基づいて処理として実装しています。</li>
         </ul>
       </div>
     </dialog>
@@ -410,7 +406,7 @@
           "user-api.js"
         ];
         for (var i = 0; i < modules.length; i += 1) {
-          document.write('<script src="' + modules[i] + '?v=' + ENGINE_VERSION + '"><\/script>');
+          document.write('<script src="' + modules[i] + '?v=' + (modules[i] === 'play.js' ? '20261228' : ENGINE_VERSION) + '"><\/script>');
         }
       })();
     </script>

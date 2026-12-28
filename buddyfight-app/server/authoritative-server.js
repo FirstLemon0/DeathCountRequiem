@@ -2280,6 +2280,8 @@ const STATIC_ROOT_FILES = new Set([
   "deck-code.js",
   "user-api.js",
   "styles.css",
+  "studio.css",
+  "studio.js",
   "builder.css",
   "gallery.css",
 ]);
