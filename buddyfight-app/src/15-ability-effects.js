@@ -1479,6 +1479,7 @@ async function executeAbilityEffect(effect, context) {
       title: `${context.card.name}で手札に加えるカード`,
       lead: `ドロップゾーンから条件を満たすカードを${amount}枚選んでください。`,
       promptSeat: state.players.indexOf(player),
+      aiRecover: true,
       owner: state.players.indexOf(player), // E-PR3: filter.buddy をドロップでも所有者判定できるよう伝播
     };
     if (effect.optional) {

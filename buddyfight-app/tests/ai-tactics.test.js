@@ -189,6 +189,10 @@ test("超上級が各ワールドの固有効果を実戦で解決する", async
     ["recommend-201712-7",/モンスターエッグで.*コールしました/,401],
     ["bf-x-td02-konton-no-shihaisha",/ギアゴッドⅦを.*コールし/,401],
     ["bf-h-sd02-sunshine-heroes",/フィーアを装備しました/,401],
+    ["td07-asmodai-gathering",/チェレックス！により.*ダメージを.*減らしました/,404],
+    ["recommend-201609-2",/ガガルガリオス.*コールしました/,402],
+    ["recommend-201802-16",/アルヴィドルを捨てました。[\s\S]*レヴァンティンの【起動】/,401],
+    ["recommend-201804-8",/ヴィルジェン.*捨てました。[\s\S]*ノーヴァの【起動】[\s\S]*ノーヴァのソウルに入れました/,402],
   ]) await t.test(id,async () => {
     logs.length=0;
     api.elements.p1DeckSelect.value=api.elements.p2DeckSelect.value=id;
@@ -296,4 +300,49 @@ test("防御分岐のために攻撃前の自軍装備を消費しない", () =>
   state.pendingAttack={defender:0,targetType:"fighter"};
   const entries=ability.script[0].options.map(option=>({option}));
   assert.equal(ctx.aiChooseSelection(entries,{promptSeat:0,purpose:"branch",min:1,max:1})[0],entries[1]);
+});
+
+test("手札を捨てる場合だけ捨てた時の誘発を優先する", () => {
+  ai.setLevel("expert",0);
+  const normal={card:unit("plain",1000,1)};
+  const reward={card:unit("draw",7000,2,{abilities:[{
+    kind:"triggered",event:"discardedFromHand",effects:[{op:"draw",amount:1}]
+  }]})};
+  const pick=(promptSeat,aiDiscard)=>ctx.aiChooseSelection([normal,reward],{
+    promptSeat,aiDiscard,purpose:"cost",min:1,max:1
+  })[0];
+  assert.equal(pick(0,true),reward);
+  assert.equal(pick(0,false),normal);
+  assert.equal(pick(1,true),normal);
+});
+
+test("モンスター1体をコストにするコールは支払い後のサイズで判断する", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("small",2000,1);
+  own.field.right=unit("large",3000,2,{size:2});
+  const card=unit("finisher",7000,3,{size:2,type:"impactMonster",
+    costs:{call:[{op:"dropOwnMonster",amount:1}]}});
+  assert.equal(ctx.expertCallCostChoices(own,card).length,1);
+  assert.equal(ctx.expertCallCostChoices(own,card)[0].card,own.field.right);
+  assert.ok(ai.scoreCall(0,card,"center")>0);
+  assert.ok(ai.scoreCall(1,card,"center")>0);
+  ai.setLevel("advanced",0);
+  assert.ok(ai.scoreCall(0,card,"center")<0);
+});
+
+test("ドロップの条件に合わない除去は温存する", () => {
+  ai.setLevel("expert",0);
+  own.drop=[];
+  enemy.field.left=unit("big",4000,2,{size:3});
+  const remove=filter=>[
+    {op:"selectCards",var:"t",controller:"opponent",from:"field",filter,amount:1},
+    {op:"destroySelected",var:"t"}
+  ];
+  const ability={script:[{op:"ifCondition",condition:{
+    op:"cardCount",controller:"self",pile:"drop",cmp:"gte",amount:1
+  },then:remove({}),else:remove({sizeLte:2})}]};
+  const targets=()=>ctx.expertRemovalTargets(0,unit("spell"),ability);
+  assert.equal(targets().length,0);
+  own.drop.push(unit("fuel"));
+  assert.equal(targets()[0].card,enemy.field.left);
 });

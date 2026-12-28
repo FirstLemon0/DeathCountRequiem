@@ -725,6 +725,7 @@ async function payCostWithSelection(player, cost = {}, selectedCard) {
       forceDialog: true,
       // 権威サーバ: コスト選択は支払い本人の席へ往復（未指定だと能動側へ誤配送＝相手手札候補が漏れる）。
       promptSeat: state.players.indexOf(player),
+      aiDiscard: true,
       purpose: "cost", // CPU対戦(src/22): コスト支払いの選択＝最小価値を差し出す
     });
     if (!selected || selected.length < discard) {
@@ -1860,6 +1861,7 @@ async function payStructuredCostWithSelectionCore(player, costSteps = [], contex
       forceDialog: true,
       // 権威サーバ: コスト選択は支払い本人の席へ往復（未指定だと能動側へ誤配送＝相手手札候補が漏れる）。
       promptSeat: state.players.indexOf(player),
+      aiDiscard: true,
       purpose: "cost", // CPU対戦(src/22): コスト支払いの選択＝最小価値を差し出す
       ...forcedCostSelectionOption(context), // T2: 効果の途中で払うコストは強制選択
     });

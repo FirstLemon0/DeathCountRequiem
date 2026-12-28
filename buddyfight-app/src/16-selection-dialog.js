@@ -738,6 +738,7 @@ async function chooseAndTakeMatchingCards(pile, filter = {}, amount = 1, exclude
     max: options.max ?? amount,
     // 権威サーバ: 選ぶ本人の席は呼び出し元責務（pile の所有者と選択者が一致しない場合があるため）。
     promptSeat: options.promptSeat,
+    aiRecover: options.aiRecover,
     // T2（オーナー裁定 2026-10-14）: 効果の解決途中の取り出し（捨てる手札・ドロップから手札へ等）は巻き戻せないため
     // 既定で強制選択（キャンセル不可）。以前はキャンセル＝0枚扱いで「3枚引いて捨てない」等が起きていた（竜雲月露）。
     allowCancel: options.allowCancel ?? false,

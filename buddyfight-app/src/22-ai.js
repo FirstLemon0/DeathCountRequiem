@@ -1496,7 +1496,7 @@ function aiScoreCall(seat, card, zone, options) {
     const overflow = aiAdv(seat, "size")
       ? aiCallWouldOverflow(player, card, zone)
       : !canAddSize(player, card);
-    if (aiIsExpert(seat) && card.costs?.call?.some(c => c.op === "dropOwnFieldCard" && (c.amount || 1) === 1)) {
+    if (aiIsExpert(seat) && expertSingleSacrifice(card)) {
       if (!expertCallCostChoices(player,card).length) return -1;
     } else if (overflow) {
       return -1; // サイズ超過コールは選ばない（ルール処理での即ドロップを避ける）
@@ -1861,6 +1861,10 @@ function aiBattleTrick(counters, seat, pending) {
       () => findUsableHandAbility(card, {counterOnly:true}));
     if (pending.targetType === "fighter" && aiFighterDamage(seat, attackers, pending) >= 2 &&
         ability?.effects?.some(effect => ["preventNextDamage", "reduceNextDamage", "preventAllDamageThisTurn"].includes(effect.op))) return counter;
+    if (aiIsExpert(seat)) {
+      const targets = expertRemovalTargets(seat,card,ability);
+      if (targets?.some(t => attackers.some(a => a.card === t.card))) return counter;
+    }
     if (!ability?.target) continue;
     const targets = targetCandidatesFromSpecForOwner(ability.target, seat, {card,ability});
     for (const effect of ability.effects || []) {
@@ -1882,6 +1886,30 @@ function aiChooseCounter(counters, seat) {
   if (aiIsAdvanced(seat) && aiAdv(seat, "counter") && !state.pendingAction) {
     const trick = aiBattleTrick(counters, seat, pending);
     if (trick) return trick;
+    if (aiIsExpert(seat)) {
+      // 攻撃中のカードは既にレスト。まだ攻撃していない後続だけを数える。
+      const current = getPendingAttackers();
+      const spent = current.map(a => a.card);
+      const remaining = fieldZones.map(z => state.players[1-seat].field[z]).filter(c => c && !c.used && !spent.includes(c));
+      const lethal = pending.targetType === "fighter" && (pending.winOnFighterDamage ||
+        aiFighterDamage(seat,current,pending) >= state.players[seat].life);
+      if (!lethal && remaining.length) {
+        for (const counter of counters) {
+          if (counter.type !== "field" || !counter.card.abilities?.some(expertMassRest)) continue;
+          const {card,zone} = counter;
+          const ability = aiWithSelected({source:"field",owner:seat,zone,instanceId:card.instanceId}, () =>
+            findUsableFieldAbilities(card,seat).find(a => isCounterAbility(a) && expertMassRest(a)));
+          if (!ability || !aiCanPayAbilityCost(state.players[seat],card,ability)) continue;
+          const filter = ability.script.find(s => s.op === "selectCards").filter || {};
+          const targets = remaining.filter(c => matchesCardFilter(c,filter));
+          const damage = targets.reduce((n,c) => n + visibleCritical(c),0);
+          if (targets.length >= 2 || damage >= 3 || damage >= state.players[seat].life ||
+              (damage > 0 && state.players[seat].hand.some(c => expertDiscardReward(seat,c)))) {
+            return {...counter,expertAbility:ability};
+          }
+        }
+      }
+    }
     if (aiIsExpert(seat) && pending.targetType === "fighter") {
       const damage = aiFighterDamage(seat,getPendingAttackers(),pending);
       if (damage >= 3 || damage >= state.players[seat].life) {
@@ -1999,6 +2027,7 @@ function aiChooseWindowCounter(counters, seat) {
       const ability = aiWithSelected({source:"hand",owner:seat,instanceId:card.instanceId},
         () => findUsableHandAbility(card, {counterOnly:true}));
       if (!ability) return false;
+      if (aiIsExpert(seat) && expertRemovalTargets(seat,card,ability)?.length === 0) return false;
       // 被弾前に防御札を空撃ちしない。除去は相手を選べる窓でのみ使う。
       if (aiCardUsesOps(card, ["preventNextDamage","reduceNextDamage","nullifyAttack"])) return false;
       if (ability.target && aiCardUsesOps(card, ["destroy","returnToHand","restTarget"])) {
@@ -2026,6 +2055,12 @@ function aiInferScriptSelectPurpose(step, context) {
   const steps = context?.__scriptSteps || [];
   const start = (context?.__scriptIndex ?? -1) + 1;
   const varKey = step.var || step.selection || step.cardVar;
+  if (aiIsExpert(context.owner) && varKey && (step.controller || "self") === "self") {
+    if (step.from === "hand" && steps.slice(start).some(s => s.op === "moveSelected" &&
+        s.var === varKey && s.discard && s.to === "drop") && step.min > 0) return "expertDiscard";
+    if (steps.slice(start).some(s => s.op === "moveSelectedToSelectedSoul" &&
+        (s.var === varKey || s.soulOfVar === varKey))) return "friendly";
+  }
   if (aiIsExpert(context.owner) && step.callable && varKey && (step.controller || "self") === "self" &&
       steps.slice(start).some(s => s.op === "ifSelection" && s.var === varKey &&
         s.then?.some(effect => effect.op === "callSelected" && effect.var === varKey))) return "friendly";
@@ -2488,12 +2523,20 @@ globalThis.__buddyfightAiApi = {
 const expertProfiles = new WeakMap();
 let expertLibrary;
 let expertDefinitions;
+function expertSingleSacrifice(card) {
+  return card?.costs?.call?.find(c => ["dropOwnFieldCard","dropOwnMonster"].includes(c.op) && (c.amount || 1) === 1);
+}
+
 // 場の1枚を支払ってからサイズ判定。上限を増やす設置を失う場合はその分も差し引く。
 function expertCallCostChoices(player, card) {
-  const cost = card.costs.call.find(c => c.op === "dropOwnFieldCard");
+  const cost = expertSingleSacrifice(card);
+  if (!cost) return [];
+  const choices = cost.op === "dropOwnMonster"
+    ? dropOwnMonsterCostCandidates(player,cost.filter,cost.excludeSource ? card.instanceId : null)
+    : ownFieldCostCandidates(player,cost.filter);
   const total = getFieldSize(player) + effectiveSizeSafe(card);
   const limit = fieldSizeLimit(player);
-  return ownFieldCostCandidates(player,cost.filter).filter(entry => {
+  return choices.filter(entry => {
     const removed = fieldZones.includes(entry.zone) ? effectiveSizeSafe(entry.card) : 0;
     const bonus = activeContinuousEffects(entry.card).reduce((n,e) =>
       e.op === "grantFieldSizeLimit" && (e.controller || "self") === "self" ? n + (e.amount || 1) : n,0);
@@ -2527,6 +2570,8 @@ function expertRoles(card) {
     if (Array.isArray(node)) return node.forEach(visit);
     if (!node || typeof node !== "object") return;
     if (node.op) roles.add(node.op);
+    if (node.event === "discardedFromHand") roles.add("discardReward");
+    if (node.op === "moveSelected" && node.discard) roles.add("discardHand");
     const fieldCondition = ["ownFieldCardExists","ownOtherFieldCardExists","ownFieldCardCountGte","hostMatches"].includes(node.op)
       || (node.op === "cardCount" && node.pile === "field" && (node.cmp || "gte") === "gte" && node.amount > 0);
     const fieldEffect = node.controller === "self" &&
@@ -2534,9 +2579,12 @@ function expertRoles(card) {
     if (node.filter && node.controller !== "opponent" && (node.from === "soul" || fieldCondition || fieldEffect)) {
       filters.push(node.filter);
     }
-    for (const key of ["target","effects","script","then","else","options","conditions","condition"]) visit(node[key]);
+    for (const key of ["target","effects","script","then","else","options","conditions","condition","cost"]) visit(node[key]);
   };
   visit(card.abilities);
+  visit(card.costs?.call);
+  visit(card.costs?.equip);
+  visit(card.costs?.cast);
   visit(card.soulAbilities);
   visit(card.callConditions);
   visit(card.useConditions);
@@ -2585,6 +2633,8 @@ function expertKeep(seat, card) {
   const pair = [...p.hand,...Object.values(p.field)].some(c =>
     c && c !== card && (role.partners.has(c.id) || plan.get(c.id)?.partners.has(card.id)));
   let value = pair ? 4 : Math.min(2,role.support / 4);
+  if (has("discardReward") && p.hand.some(c => c !== card && plan.get(c.id)?.roles.has("discardHand"))) value += 7;
+  if (card.abilities?.some(a => a.effects?.some(e => e.op === "preventNextDamage" && e.gainLife))) value += 5;
   if (has("equipSelf") && !p.field.item) value += 5;
   if (card.cannotCallNormally && card.keywords?.includes("tripleAttack") && p.field.item) value += 8;
   if (card.keywords?.includes("set") && !setZones.some(z => p.field[z]?.name === card.name)) value += 7;
@@ -2616,12 +2666,42 @@ function expertGuardBranch(ability) {
       option.script?.some(effect => effect.op === "preventNextDamage" && effect.all)));
 }
 
+// 捨てた時の誘発を手札からの支払いだけで評価。チャージやソウルへの移動では誘発しない。
+function expertDiscardReward(seat, card) {
+  return card.abilities?.some(a => a.kind === "triggered" && a.event === "discardedFromHand" &&
+    !isAbilityLimitUsed(seat,card,a) && checkAbilityConditions(a,seat,{owner:seat,card}));
+}
+
+// 条件分岐後の相手の場から1枚選んで破壊する効果だけを扱う。
+// 対象がいない間は使わず、対抗では現在攻撃中の札に届くかを確認する。
+function expertRemovalTargets(seat,card,ability) {
+  const script = ability?.script;
+  if (script?.length !== 1 || script[0].op !== "ifCondition") return null;
+  const branch = script[0];
+  if (branch.condition?.op !== "cardCount" || branch.condition.pile !== "drop") return null;
+  const context = {owner:seat,card,ability,vars:{}};
+  const steps = checkCondition(branch.condition,seat,context) ? branch.then : branch.else;
+  if (steps?.length !== 2) return null;
+  const [pick,remove] = steps;
+  if (pick.op !== "selectCards" || pick.controller !== "opponent" || pick.from !== "field" ||
+      remove.op !== "destroySelected" || pick.var !== remove.var) return null;
+  return scriptCardSelectionCandidates(pick,context);
+}
+
+function expertMassRest(ability) {
+  return ability.script?.some(step => step.op === "selectCards" && step.controller === "opponent" &&
+    step.from === "field" && step.maxFrom?.source === "fieldCardCount" &&
+    ability.script.some(effect => effect.op === "restSelected" && effect.var === step.var));
+}
+
 function expertFieldActions(seat, zone, card, abilities) {
   const actions = [];
   const p = state.players[seat];
   const soul = card.soul || [];
   for (const [index,ability] of abilities.entries()) {
-    if (expertGuardBranch(ability)) continue;
+    if (expertGuardBranch(ability) || (isCounterAbility(ability) && expertMassRest(ability))) continue;
+    if (ability.target && ability.allowMissingTarget && ability.effects?.some(e => e.op === "destroy" && e.target === "$target") &&
+        !targetCandidatesFromSpecForOwner(ability.target,seat,{card,ability}).some(t => t.owner !== seat)) continue;
     const script = ability.script || [];
     const grant = script.find(s => s.op === "grantPhaseCallRight" && s.from === "soul");
     const source = script.find(s => s.op === "selectCards" && s.from === "soul");
@@ -2630,6 +2710,12 @@ function expertFieldActions(seat, zone, card, abilities) {
     const key = ["field",card.instanceId,ability.soulSourceCard?.instanceId || "",ability.id || index].join(":") + repeat;
     if (aiSession.usedOnceKeys.has(key)) continue;
     let score = aiScoreFieldAbility(seat, card, [ability]);
+    if (script[0]?.op === "moveTopDeckToDrop" && script.some(s => s.then?.some(e => e.op === "putTopDeckToGauge"))) {
+      if (p.deck.length <= script[0].amount + 2) continue;
+      score += 20;
+    }
+    const recovery = ability.effects?.find(e => e.op === "moveMatchingDropToHand");
+    if (recovery && !p.drop.some(c => matchesCardFilter(c,recovery.filter || {},{owner:seat}))) continue;
     // 複数装備を先に解決し、手札からの追加装備でゲージを使い切らない。
     if (script.filter(s => s.op === "equipSelectedAsItem").length > 1) score += 30;
     if (grant || deploy) {
@@ -2651,6 +2737,27 @@ function expertFieldActions(seat, zone, card, abilities) {
 
 function expertSelection(entries, options) {
   const seat = options.promptSeat;
+  if (options.aiDiscard || options.purpose === "expertDiscard" || options.purpose === "discardForRemoval") {
+    const p = state.players[seat];
+    const removal = options.purpose === "discardForRemoval";
+    const price = e => {
+      const card = e.card;
+      if (expertDiscardReward(seat,card)) return aiCardUsesOps(card,["draw","putTopDeckToGauge"]) ? -60 : -50;
+      if (aiAbilityNullifiesAttack(card) || expertFinisher(seat,card)) return 100;
+      const duplicate = p.hand.some(other => other !== card && other.id === card.id);
+      return aiEntryValue(e) + expertKeep(seat,card) + (duplicate ? 0 : 3);
+    };
+    const ranked = entries.map(entry => ({entry,value:price(entry)})).sort((a,b) => a.value-b.value);
+    if (!removal) return ranked.slice(0,options.min).map(v => v.entry);
+    // 捨てた枚数だけ除去する。相手の場が薄い時には手札を使い切らない。
+    const targets = Object.values(state.players[1-seat].field).filter(Boolean).length;
+    return ranked.filter(v => v.value < 100).slice(0,Math.min(targets,options.max)).map(v => v.entry);
+  }
+  if (options.purpose === "hostile" && options.max === 1 && state.pendingAttack?.defender === seat) {
+    const attackers = getPendingAttackers();
+    const pick = entries.find(e => e.owner === 1-seat && attackers.some(a => a.card === e.card));
+    if (pick) return [pick];
+  }
   if (options.purpose === "branch" && state.pendingAttack?.defender === seat) {
     const guard = entries.find(e => e.option?.script?.some(effect => effect.op === "preventNextDamage" && effect.all));
     if (guard) return [guard];
@@ -2663,7 +2770,7 @@ function expertSelection(entries, options) {
   }
   if (options.purpose === "cost" && options.min === 1 && options.max === 1 && entries.every(e => e.source === "field")) {
     const source = state.selected?.source === "hand" && state.selected.owner === seat && getSelectedCard();
-    if (source?.costs?.call?.some(c => c.op === "dropOwnFieldCard")) {
+    if (expertSingleSacrifice(source)) {
       const choices = expertCallCostChoices(state.players[seat],source);
       const valid = entries.filter(e => choices.some(c => c.card === e.card));
       if (valid.length) return valid.sort((a,b) => aiEntryValue(a)-aiEntryValue(b)).slice(0,1);
@@ -2685,6 +2792,19 @@ function expertSelection(entries, options) {
     return entries.filter(e => e.zone !== "center" && e.card?.used).slice(0,options.max);
   }
   const fusion = options.aiTargetEffects?.some(e => e.op === "moveSelfToTargetSoul");
+  if (options.aiRecover) {
+    const p = state.players[seat];
+    const ranked = entries.map(entry => {
+      const card = entry.card;
+      let score = aiEntryValue(entry) + 2 * expertKeep(seat,card);
+      if (aiAbilityNullifiesAttack(card) && !p.hand.some(aiAbilityNullifiesAttack)) score += 18;
+      if (card.type === "monster" && effectiveSizeSafe(card) + getFieldSize(p) <= fieldSizeLimit(p) &&
+          !card.cannotCallNormally && aiCanPayCardCost(p,card,"call")) score += 9;
+      if (card.type === "impactMonster" && aiCanPayCardCost(p,card,"call")) score += 10;
+      return {entry,score};
+    });
+    return ranked.sort((a,b) => b.score-a.score).slice(0,options.max).map(v => v.entry);
+  }
   if (!fusion && !options.aiLoadSoul && !["search","loadSoul"].includes(options.purpose)) return;
   const value = e => aiEntryValue(e) + 3 * expertKeep(seat,e.card) +
     (fusion && hasKeyword(e.card,"soulguard") && !e.card.soul?.length ? 12 : 0);
@@ -2693,6 +2813,21 @@ function expertSelection(entries, options) {
 
 function expertGaugeCost(costs) {
   return (costs || []).reduce((v,c) => v + (c.op === "payGauge" ? Number(c.amount) || 0 : 0),0);
+}
+
+// 場の1枚をコストにする必殺モンスター用のゲージとコール先を確保する。
+function expertImpactCall(seat) {
+  const p = state.players[seat];
+  if ((state.impactMonsterCallsThisTurn?.[seat] || 0) > 0) return null;
+  for (const card of p.hand) {
+    if (card.type !== "impactMonster" || card.cannotCallNormally || card.callStack ||
+        !aiCanPayCardCost(p,card,"call") || !aiCallDeclarable(seat,card)) continue;
+    const sacrifice = expertSingleSacrifice(card);
+    if (!sacrifice || !expertCallCostChoices(p,card).length) continue;
+    const slot = fieldZones.find(z => !p.field[z] && !isCallZoneBlocked(seat,card,z));
+    if (slot) return {gauge:expertGaugeCost(card.costs.call),card};
+  }
+  return null;
 }
 
 // 既に条件を満たす直接ダメージ必殺技の支払いと空きセンターを温存する。
@@ -2718,7 +2853,7 @@ function expertFinisher(seat, card) {
 function expertPlanMain(seat, actions) {
   const p = state.players[seat];
   const plan = expertProfile(seat);
-  const finish = p.hand.map(c => expertFinisher(seat,c)).find(Boolean);
+  const finish = p.hand.map(c => expertFinisher(seat,c)).find(Boolean) || expertImpactCall(seat);
   const available = p.gauge.length - (finish?.gauge || 0);
   const candidates = [];
   for (const action of actions) {
@@ -2732,12 +2867,27 @@ function expertPlanMain(seat, actions) {
     const purpose = call ? "call" : kind === "arrive" ? "arrival" : kind === "use" ? "cast" : kind;
     const costs = action.ability?.cost || card?.costs?.[purpose];
     const gauge = expertGaugeCost(costs);
-    if (finish && (gauge > available || (finish.open && slot === "center"))) continue;
+    if (kind === "use" && expertRemovalTargets(seat,card,action.ability)?.length === 0) continue;
+    if (finish && (gauge > available || (finish.open && slot === "center") ||
+        (call && finish.card && !fieldZones.some(z => z !== slot && !p.field[z] && !isCallZoneBlocked(seat,finish.card,z))))) continue;
+    if (kind === "use" && card?.type === "spell" && action.ability?.effects?.some(e =>
+        ["preventNextDamage","reduceNextDamage","preventAllDamageThisTurn"].includes(e.op)) &&
+        isCounterAbility(action.ability)) continue;
     if (slot === "center" && !p.field.center && p.field.item && visibleCritical(p.field.item) >= 2 &&
         !hasKeyword(p.field.item,"canAttackWithCenter") && p.life > 3) continue;
     const size = call ? effectiveSizeSafe(card) - (p.field[zone] ? effectiveSizeSafe(p.field[zone]) : 0) : 0;
     let score = action.score;
     if (equip && !p.field.item && role?.roles.has("equipSelf")) score += 9;
+    if (kind === "use" && costs?.some(c => c.op === "discardHand") &&
+        p.hand.some(c => c !== card && expertDiscardReward(seat,c))) score += 12;
+    // 登場で手札を捨てた枚数だけ破壊する場合、相手の展開を待つ価値を考慮する。
+    if (call && role?.roles.has("destroySelected") && role.roles.has("discardHand") &&
+        card.abilities?.some(a => a.event === "enter" && a.script?.some(step => step.maxFrom?.source === "selectedCount"))) {
+      const targets = Object.values(state.players[1-seat].field).filter(Boolean).length;
+      if (targets && p.hand.length > 1) score += Math.min(3,targets,p.hand.length-1) * 9;
+      else if (!targets && p.life > 5 && p.hand.some(c => c !== card && c.type === "monster" &&
+          !c.cannotCallNormally && aiCanPayCardCost(p,c,"call"))) score -= 9;
+    }
     if (role?.roles.has("moveSelfToTargetSoul") && kind === "use") score += 5;
     if (role?.roles.has("putTopDeckToGauge") && p.gauge.length < 2) score += 6;
     if (role?.roles.has("searchDeckToHand")) score += 4;
