@@ -443,3 +443,80 @@ test("場の発動条件が満たされない登場時除去を過大評価し�
   enemy.field.left=null;
   assert.equal(ctx.expertActionThreat(action,1),1);
 });
+
+test("超上級の先読みはセンター突破後の二撃を残し、実盤面を変更しない", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("breaker",6000,1);
+  own.field.right=unit("ace",6000,3,{keywords:["doubleAttack"]});
+  enemy.field.center=unit("wall",1000,1,{defense:5000});
+  enemy.life=6;
+  enemy.hand=[];
+  const actions=ai.enumerateAttacks(0);
+  const prior=actions.find(a=>a.key==="attack:ace:center");
+  assert.ok(prior);
+  prior.score=100;
+  const before=JSON.stringify(state);
+  assert.equal(ctx.expertPlanAttack(0,actions).key,"attack:breaker:center");
+  assert.equal(JSON.stringify(state),before);
+  own.field.right.doubleAttackUsed=true;
+  assert.equal(ctx.expertPlanAttack(0,actions),prior);
+  own.field.right.doubleAttackUsed=false;
+  enemy.field.center.keywords=["soulguard"];
+  enemy.field.center.soul=[unit("soul")];
+  assert.equal(ctx.expertPlanAttack(0,actions),prior);
+});
+
+test("超上級は盾1枚で止まる連携と単騎二撃を比較し、非公開領域を読まない", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("a");
+  own.field.right=unit("b");
+  enemy.life=2;
+  const actions=["link:a+b:fighter","attack:a:fighter","attack:b:fighter"].map(key=>({key,score:10}));
+  enemy.hand=[];
+  assert.equal(ctx.expertPlanAttack(0,actions),actions[0]);
+  enemy.hand=[shield.card];
+  const forecast=()=>ctx.expertAttackForecast(0,actions,actions[0]);
+  const expected=forecast();
+  assert.equal(expected.action,actions[1]);
+  assert.ok(expected.guarded>=1000 && expected.risk>0);
+  const hidden=cards=>new Proxy(cards,{get(target,key){
+    if(key==="length") return target.length;
+    throw Error("非公開情報を参照 "+String(key));
+  }});
+  enemy.hand=hidden([unit("other")]);
+  enemy.deck=hidden([unit("secret")]);
+  state.deckIds=hidden(["own","secret"]);
+  assert.deepEqual(forecast(),expected);
+  assert.equal(ctx.expertPlanAttack(0,actions),actions[1]);
+});
+
+test("超上級は単騎無効化耐性とセンター貫通を先読みに含める", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("a",4000,3);
+  own.field.right=unit("b",4000,2,{keywords:["singleAttackCannotBeNullified","penetrate"]});
+  enemy.life=2;
+  enemy.hand=[unit("unknown")];
+  enemy.field.center=unit("wall",1000,1,{keywords:["soulguard"],soul:[unit("soul")]});
+  const actions=ai.enumerateAttacks(0);
+  const prior=actions.find(a=>a.key==="attack:a:center");
+  prior.score=100;
+  const f=ctx.expertAttackForecast(0,actions,prior);
+  assert.equal(f.action.key,"attack:b:center");
+  assert.ok(f.guarded>=1000);
+  assert.equal(ctx.expertPlanAttack(0,actions),f.action);
+});
+
+test("反撃で失う多回攻撃を追撃に数えず、探索は3回までに収める", () => {
+  ai.setLevel("expert",0);
+  own.field.left=unit("ace",5000,2,{keywords:["quadrupleAttack"]});
+  enemy.field.center=unit("wall",3000,1,{keywords:["soulguard"],soul:[unit("soul")]});
+  enemy.hand=[];
+  const actions=[{key:"attack:ace:center",score:10}];
+  const read=()=>ctx.expertAttackForecast(0,actions,actions[0]);
+  enemy.life=4;
+  assert.ok(read().open<1000);
+  enemy.life=2;
+  assert.ok(read().open>=1000);
+  enemy.field.center.keywords.push("counterattack");
+  assert.ok(read().open<1000);
+});

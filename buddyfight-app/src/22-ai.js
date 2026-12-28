@@ -2954,8 +2954,128 @@ function expertPlanMain(seat, actions) {
   })));
 }
 
-// 単騎と連携で同じ攻撃者を二重計上しない。今通せる攻撃の中で致死になる順を探す。
 function expertPlanAttack(seat, actions) {
+  const prior = expertBaselineAttack(seat, actions);
+  if (state.turnCount === 1 || !prior || !/^(attack|flagattack|link):/.test(prior.key)) return prior;
+  const forecast = expertAttackForecast(seat, actions, prior);
+  return forecast?.action || prior;
+}
+
+// 実盤面に触れるのは投影時だけ。探索中は残り攻撃回数、ソウル枚数、ライフを分岐ごとに更新する。
+function expertAttackForecast(seat, actions, prior) {
+  const p = state.players[seat], foe = state.players[1-seat];
+  if (Object.values(foe.field).some(isFaceHiddenCard)) return null;
+  const slots = new Map();
+  for (const [zone,card] of Object.entries({...p.field,flag:p.flag})) {
+    if (card) slots.set(card.instanceId,{owner:seat,zone,card});
+  }
+  const units = new Map(), strikes = [], walls = {}, guards = {}, moves = [];
+  for (const action of actions) {
+    if (action.score <= 0 || !/^(attack|flagattack|link):/.test(action.key)) continue;
+    const [,ids,target] = action.key.split(":");
+    const group = ids.split("+").map(id => slots.get(id));
+    if (!group.every(Boolean)) return null;
+    const attackers = group.map(slot => {
+      if (!units.has(slot)) {
+        const card = slot.card;
+        // 旧形式の使用回数を補完する際も実カードには書き込まない。
+        const uses = ensureMultiAttackUses({...card});
+        let count = 1;
+        if (!card.cannotStandThisTurn) {
+          for (const {n,keyword} of MULTI_ATTACK_KEYWORDS) {
+            if (hasKeyword(card,keyword)) count = Math.max(count,n-(uses[n] || 0));
+          }
+        }
+        units.set(slot,{
+          index:strikes.length, power:visiblePower(card), defense:visibleDefense(card),
+          pierce:hasKeyword(card,"penetrate") ? visibleCritical(card) : 0,
+          immune:hasKeyword(card,"singleAttackCannotBeNullified"),
+          soul:canUseSoulguard(card)
+        });
+        strikes.push(count);
+      }
+      return units.get(slot);
+    });
+    if (target !== "fighter" && !walls[target]) {
+      const card = foe.field[target];
+      if (!card) return null;
+      walls[target] = {defense:visibleDefense(card), counter:hasKeyword(card,"counterattack") ? visiblePower(card) : -1};
+      guards[target] = canUseSoulguard(card) ? card.soul.length : 0;
+    }
+    moves.push({
+      action,target,attackers,immune:attackers.length === 1 && attackers[0].immune,
+      power:attackers.reduce((sum,a) => sum+a.power,0),
+      damage:target === "fighter" ? aiFighterDamage(1-seat,group) :
+        target === "center" ? attackers.reduce((sum,a) => sum+a.pierce,0) : 0
+    });
+  }
+  if (!moves.length) return null;
+  // センター消滅後にだけ解禁する仮の単騎攻撃。実際に実行するのは列挙済みの初手だけ。
+  if (walls.center) {
+    for (const [slot,a] of units) {
+      if (moves.some(m => m.target === "fighter" && m.attackers.length === 1 && m.attackers[0] === a)) continue;
+      if (!canAttackTargetValue(slot,"fighter")) continue;
+      const damage = aiFighterDamage(1-seat,[slot]);
+      if (damage > 0) moves.push({target:"fighter",attackers:[a],immune:a.immune,damage});
+    }
+  }
+  // 盾の有無は確定させない。公開された使用例と手札枚数から分岐の重みだけを決める。
+  const hand = foe.hand.length;
+  const seen = hand && foe.drop.some(c => !isFaceHiddenCard(c) && aiAbilityNullifiesAttack(c));
+  const risk = hand ? Math.min(0.55,0.1+0.07*hand+(seen ? 0.12 : 0)) : 0;
+  const priority = m => (m.action === prior ? 1000 : 0) + (m.action?.score ?? 8+m.damage);
+  moves.sort((a,b) => priority(b)-priority(a));
+  let nodes = 0, choice = null;
+  function search(life, remaining, souls, depth, shield) {
+    if (life <= 0) return {open:1000+depth*10,guarded:1000+depth*10};
+    if (!depth) return {open:0,guarded:0};
+    let openBest = 0, guardedBest = 0, width = 0;
+    for (const m of moves) {
+      const wall = walls[m.target];
+      if (!m.action && souls.center !== -1) continue;
+      if (wall && (souls[m.target] < 0 || m.power < wall.defense)) continue;
+      if (m.attackers.some(a => !remaining[a.index])) continue;
+      if (++width > 6) break;
+      nodes++;
+      const spent = remaining.slice();
+      for (const a of m.attackers) spent[a.index]--;
+      const blocked = shield && !m.immune ? search(life,spent,souls,depth-1,false).open : Infinity;
+      let next = souls, gain = 0;
+      if (wall) {
+        next = {...souls,[m.target]:souls[m.target]-1};
+        gain = next[m.target] < 0 ? 14 : 5;
+        if (next[m.target] >= 0) {
+          const lost = m.attackers.find(a => !a.soul && wall.counter >= a.defense);
+          if (lost) {
+            spent[lost.index] = 0;
+            gain -= 14;
+          }
+        }
+      }
+      gain += Math.min(life,m.damage)*10;
+      const hit = search(life-m.damage,spent,next,depth-1,shield);
+      // 勝てる手順同士では決着の早さを優先し、余分な破壊には加点しない。
+      const addGain = value => value >= 1000 ? value : Math.min(500,value+gain);
+      const open = addGain(hit.open);
+      // 相手は今止めるか次に残すかを選べる。初手を選ぶ前にはどちらの手札か分からない。
+      const guarded = Math.min(blocked,addGain(hit.guarded));
+      if (depth === 3) {
+        const score = open*(1-risk)+guarded*risk;
+        if (!choice || score > choice.score) choice = {action:m.action,score,open,guarded};
+      }
+      openBest = Math.max(openBest,open);
+      guardedBest = Math.max(guardedBest,guarded);
+    }
+    return {open:openBest,guarded:guardedBest};
+  }
+  search(foe.life,strikes,guards,3,risk > 0);
+  // 決着が見えない局面では誘発・起動能力等を含む従来の評価を優先する。
+  return choice && { ...choice, action:choice.open >= 1000 ? choice.action : prior, risk,nodes };
+}
+
+
+// 単騎と連携で同じ攻撃者を二重計上しない。今通せる攻撃の中で致死になる順を探す。
+function expertBaselineAttack(seat, actions) {
   const p = state.players[seat];
   const life = state.players[1-seat].life;
   const slots = new Map();
