@@ -544,7 +544,8 @@ async function aiExecuteCounter(pick) {
   } else {
     state.selected = { source: "drop", owner: pick.seat, instanceId: pick.card.instanceId };
   }
-  await useCardAction();
+  if (pick.expertAbility) await expertUse(pick.seat,pick.expertAbility);
+  else await useCardAction();
 }
 
 // --------------------------------------------------------------------------
@@ -930,16 +931,18 @@ function aiEnumerateMainActions(seat) {
     const ability = aiWithSelected({ source: "hand", owner: seat, instanceId: card.instanceId }, () =>
       aiIsExpert(seat) ? expertHandAbility(seat, card) : findUsableHandAbility(card),
     );
-    if (!ability) continue;
+    // 『設置』は手札起動を持たず、castSpell から直接 castSetSpell に進む。
+    const setSpell = !ability && aiIsExpert(seat) && expertCanSet(seat,card);
+    if (!ability && !setSpell) continue;
     usableHand.add(card.instanceId);
     actions.push({
       key: `use:${card.instanceId}`,
       ability,
-      score: aiScoreHandUse(seat, card, ability),
+      score: setSpell ? 22 : aiScoreHandUse(seat, card, ability),
       exec: async () => {
         state.selected = { source: "hand", owner: seat, instanceId: card.instanceId };
         elements.effectTarget.value = "";
-        if (aiIsExpert(seat)) await expertUse(seat, ability);
+        if (ability && aiIsExpert(seat)) await expertUse(seat, ability);
         else await useCardAction();
       },
     });
@@ -994,6 +997,10 @@ function aiEnumerateMainActions(seat) {
   // アイテム装備（手札能力として使えないアイテムの通常装備経路）
   for (const card of player.hand) {
     if (card.type !== "item" || usableHand.has(card.instanceId)) continue;
+    if (aiIsExpert(seat) && (card.equipOnlyByAbility || !aiWithSelected(
+      {source:"hand", owner:seat, instanceId:card.instanceId},
+      () => checkCardConditions(card.equipConditions || [],seat) && aiCanPayCardCost(player,card,"equip")
+    ))) continue;
     actions.push({
       key: `equip:${card.instanceId}`,
       score: aiScoreEquip(seat, card),
@@ -1080,6 +1087,7 @@ function aiEnumerateAttacks(seat, attackerFilter) {
   for (const zone of Object.keys(player.field)) {
     const card = player.field[zone];
     if (!card || card.used) continue;
+    if (aiIsExpert(seat) && effectiveCardType(card) === "spell") continue;
     if (attackerFilter && !attackerFilter(card)) continue; // ファイナルフェイズの必殺モンスター限定攻撃(aiFinalStep)用
     if (!canDeclareAttack({ owner: seat, zone, card })) continue;
     const targets = aiWithSelected({ source: "field", owner: seat, zone, instanceId: card.instanceId }, () =>
@@ -1175,7 +1183,7 @@ function aiEnumerateLinkAttacks(seat, singles) {
   const advanced = aiIsAdvanced(seat);
   if (advanced) singles = singles.filter(({ card }) => !linkAttackRestricted(card));
   const itemDefense = aiOpponentItemDefense(seat);
-  const blocksLink = advanced && itemDefense > 0 && zones.some((zone) => {
+  const blocksLink = advanced && (itemDefense > 0 || aiIsExpert(seat)) && zones.some((zone) => {
     const card = opponent.field[zone];
     return activeContinuousEffects(card).some(effect =>
       effect.op === "fighterCannotBeLinkAttacked" &&
@@ -1191,13 +1199,20 @@ function aiEnumerateLinkAttacks(seat, singles) {
         if (!b.targets.some((t) => t.value === target.value)) continue; // 双方がこの対象を攻撃できること
         if (target.value === "fighter") {
           // 単騎で通る札があっても、もう一枚の打点を加えると勝てる場合がある。
-          if (blocksLink || itemDefense <= 0 || combinedPower < itemDefense) continue;
+          if (blocksLink || combinedPower < itemDefense) continue;
+          const trigger = aiIsExpert(seat) && expertLinkTrigger(seat,[a,b]);
+          if (itemDefense <= 0 && !trigger) continue;
           let combined;
           if (advanced) {
             const pair = [a, b].map(({ card, zone }) => ({ card, zone, owner: seat }));
             const solo = pair.map(slot => aiFighterDamage(1 - seat, [slot]));
             combined = aiFighterDamage(1 - seat, pair);
-            if (combined <= solo[0] + solo[1] || solo.some(damage => damage >= opponent.life)) continue;
+            if (solo.some(damage => damage >= opponent.life)) continue;
+            if (trigger && combined > 0 && combined >= solo[0] + solo[1] && combined < opponent.life) {
+              actions.push(aiLinkAction(seat,[a,b],"fighter",16 + combined));
+              continue;
+            }
+            if (combined <= solo[0] + solo[1]) continue;
             if (combined < opponent.life && solo.some(damage => damage > 0)) continue;
           } else {
             // 中級（旧上級）は二枚とも単騎で通らない場合だけ連携する。
@@ -1425,10 +1440,10 @@ function aiPlanCharge(player) {
       return 9 + (card.critical || 0);
     }
     if (card.type === "monster") {
-      const size = effectiveSizeSafe(card);
+      const size = aiIsExpert(seat) ? effectiveSizeSafe(card) * 3 / Math.max(3,fieldSizeLimit(player)) : effectiveSizeSafe(card);
       const extra = hasKeyword(card, "doubleAttack") || hasKeyword(card, "soulguard") ||
         aiCardUsesOps(card, ["destroy", "draw", "destroySelected"]) ? 5 : 0;
-      return 3 + cardValue(card) / 4 - size + extra + (size > free ? -3 : 0);
+      return 3 + cardValue(card) / 4 - size + extra + (effectiveSizeSafe(card) > free ? -3 : 0);
     }
     if (card.type === "impact") return gauge >= 3 && !player.field.center ? 6 : 1;
     if (aiCardUsesOps(card, ["putTopDeckToGauge"]) && gauge < 2) return 5;
@@ -1439,7 +1454,7 @@ function aiPlanCharge(player) {
   const seat = aiSeatOfPlayer(player);
   if (aiIsExpert(seat) && gauge < 4) {
     // 盾・装備・着任は残し、余剰札をチャージ＆ドローで入れ替える。
-    const cycle = hand.filter(c => !shields.includes(c) && c.type !== "item" &&
+    const cycle = hand.filter(c => !shields.includes(c) && c.type !== "item" && !c.keywords?.includes("set") &&
       !c.keywords?.includes("arrival") && !expertFinisher(seat,c)).map(card => ({
         card, value:cardValue(card) + 2 * expertKeep(seat,card) + (card.type === "impact" && gauge >= 3 ? 12 : 0)
       })).sort((a,b) => a.value-b.value);
@@ -1481,7 +1496,9 @@ function aiScoreCall(seat, card, zone, options) {
     const overflow = aiAdv(seat, "size")
       ? aiCallWouldOverflow(player, card, zone)
       : !canAddSize(player, card);
-    if (overflow) {
+    if (aiIsExpert(seat) && card.costs?.call?.some(c => c.op === "dropOwnFieldCard" && (c.amount || 1) === 1)) {
+      if (!expertCallCostChoices(player,card).length) return -1;
+    } else if (overflow) {
       return -1; // サイズ超過コールは選ばない（ルール処理での即ドロップを避ける）
     }
   }
@@ -1508,7 +1525,9 @@ function aiScoreCall(seat, card, zone, options) {
         const durable = visibleDefense(card) >= 6000 || hasKeyword(card, "soulguard");
         if (hasShield || (preferWeapon && player.life > 3 && !durable)) return 0;
       }
-      score += critical * 2 - size * 2;
+      // カオス等の特殊なサイズ上限では、通常のサイズ3を基準とした減点を正規化。
+      const relativeSize = aiIsExpert(seat) ? size * 3 / Math.max(3,fieldSizeLimit(player)) : size;
+      score += critical * 2 - relativeSize * 2;
       if (hasKeyword(card,"lifeLink")) score -= 2;
       if (hasKeyword(card,"move") && zone !== "center") score += 3;
       if (zone === "center") score += Math.min(9, visibleDefense(card) / 900);
@@ -1589,6 +1608,7 @@ function aiScoreEquip(seat, card) {
   // 既に装備中なら「置き換え」になる。主枠のアイテムより弱いなら装備しない（今のアイテムを失う）。
   // 追加枠に並存できるアイテムは置き換えにならないので減点しない。
   const current = player?.field?.item;
+  if (aiIsExpert(seat) && card.type === "item" && canEquipAsExtraItem(player,card)) return score + 4;
   if (current && !card.allowExtraItemEquip && !card.canEquipAsExtraItem) {
     const currentCritical = stat(typeof visibleCritical === "function" ? visibleCritical : null, current, current.critical || 0);
     const currentDefense = stat(typeof visibleDefense === "function" ? visibleDefense : null, current, current.defense || 0);
@@ -1862,6 +1882,20 @@ function aiChooseCounter(counters, seat) {
   if (aiIsAdvanced(seat) && aiAdv(seat, "counter") && !state.pendingAction) {
     const trick = aiBattleTrick(counters, seat, pending);
     if (trick) return trick;
+    if (aiIsExpert(seat) && pending.targetType === "fighter") {
+      const damage = aiFighterDamage(seat,getPendingAttackers(),pending);
+      if (damage >= 3 || damage >= state.players[seat].life) {
+        for (const counter of counters) {
+          if (counter.type !== "field") continue;
+          const {card,zone} = counter;
+          const ability = aiWithSelected({source:"field",owner:seat,zone,instanceId:card.instanceId}, () =>
+            findUsableFieldAbilities(card,seat).find(expertGuardBranch));
+          if (ability && aiCanPayAbilityCost(state.players[seat],card,ability)) {
+            return {...counter,expertAbility:ability};
+          }
+        }
+      }
+    }
   }
   const shields = counters.filter((counter) => counter.type === "hand" && aiAbilityNullifiesAttack(counter.card));
   if (!shields.length) {
@@ -1992,6 +2026,9 @@ function aiInferScriptSelectPurpose(step, context) {
   const steps = context?.__scriptSteps || [];
   const start = (context?.__scriptIndex ?? -1) + 1;
   const varKey = step.var || step.selection || step.cardVar;
+  if (aiIsExpert(context.owner) && step.callable && varKey && (step.controller || "self") === "self" &&
+      steps.slice(start).some(s => s.op === "ifSelection" && s.var === varKey &&
+        s.then?.some(effect => effect.op === "callSelected" && effect.var === varKey))) return "friendly";
   const targetsOpponent = /opponent|相手/i.test(JSON.stringify(step.from ?? step.zone ?? ""));
   for (let i = start; i < steps.length; i += 1) {
     const next = steps[i];
@@ -2451,6 +2488,38 @@ globalThis.__buddyfightAiApi = {
 const expertProfiles = new WeakMap();
 let expertLibrary;
 let expertDefinitions;
+// 場の1枚を支払ってからサイズ判定。上限を増やす設置を失う場合はその分も差し引く。
+function expertCallCostChoices(player, card) {
+  const cost = card.costs.call.find(c => c.op === "dropOwnFieldCard");
+  const total = getFieldSize(player) + effectiveSizeSafe(card);
+  const limit = fieldSizeLimit(player);
+  return ownFieldCostCandidates(player,cost.filter).filter(entry => {
+    const removed = fieldZones.includes(entry.zone) ? effectiveSizeSafe(entry.card) : 0;
+    const bonus = activeContinuousEffects(entry.card).reduce((n,e) =>
+      e.op === "grantFieldSizeLimit" && (e.controller || "self") === "self" ? n + (e.amount || 1) : n,0);
+    return total - removed <= limit - bonus;
+  });
+}
+
+function expertCanSet(seat, card) {
+  const p = state.players[seat];
+  if (card.type !== "spell" || !hasKeyword(card,"set") || controllerSpellUsePrevented(seat)) return false;
+  if (card.uniqueSet && setZones.some(z => p.field[z]?.name === card.name)) return false;
+  if (p.setLockedIdsThisTurn?.includes(card.id) || p.setLockedNamesThisTurn?.includes(card.name)) return false;
+  return aiWithSelected({source:"hand",owner:seat,instanceId:card.instanceId}, () =>
+    canUseCardForFlag(p,card) && checkCardConditions(card.useConditions || [],seat,{card,owner:seat}) &&
+    aiCanPayCardCost(p,card,"cast"));
+}
+
+// 宣言前は pendingAttack がまだ無いので、攻撃元の条件だけ候補のペアで照合する。
+function expertLinkTrigger(seat, attackers) {
+  return Object.values(state.players[seat].field).some(card => card?.abilities?.some(a =>
+    a.kind === "triggered" && a.event === "allyLinkAttack" && !isAbilityLimitUsed(seat,card,a) &&
+    (a.conditions || []).every(condition => condition.op === "pendingAttackBySource"
+      ? attackers.some(slot => slot.card === card)
+      : checkCondition(condition,seat,{card,owner:seat,attackers}))));
+}
+
 function expertRoles(card) {
   const roles = new Set();
   const filters = [];
@@ -2517,6 +2586,8 @@ function expertKeep(seat, card) {
     c && c !== card && (role.partners.has(c.id) || plan.get(c.id)?.partners.has(card.id)));
   let value = pair ? 4 : Math.min(2,role.support / 4);
   if (has("equipSelf") && !p.field.item) value += 5;
+  if (card.cannotCallNormally && card.keywords?.includes("tripleAttack") && p.field.item) value += 8;
+  if (card.keywords?.includes("set") && !setZones.some(z => p.field[z]?.name === card.name)) value += 7;
   if (has("finish") && state.players[1-seat].life <= 5) value += 5;
   if (has("searchDeckToHand") || has("draw")) value += 2;
   if (has("putTopDeckToGauge") && p.gauge.length < 3) value += 2;
@@ -2538,11 +2609,19 @@ function expertHandAbility(seat, card) {
   return choices.reduce((best,a) => !best || value(a) > value(best) ? a : best, null);
 }
 
+// 場のカードを消費する防御分岐は自ターンの先払いを避け、攻撃の対抗窓に残す。
+function expertGuardBranch(ability) {
+  return isCounterAbility(ability) && ability.cost?.some(c => c.op === "dropOwnFieldCard") &&
+    ability.script?.some(step => step.op === "chooseBranch" && step.options?.some(option =>
+      option.script?.some(effect => effect.op === "preventNextDamage" && effect.all)));
+}
+
 function expertFieldActions(seat, zone, card, abilities) {
   const actions = [];
   const p = state.players[seat];
   const soul = card.soul || [];
   for (const [index,ability] of abilities.entries()) {
+    if (expertGuardBranch(ability)) continue;
     const script = ability.script || [];
     const grant = script.find(s => s.op === "grantPhaseCallRight" && s.from === "soul");
     const source = script.find(s => s.op === "selectCards" && s.from === "soul");
@@ -2551,6 +2630,8 @@ function expertFieldActions(seat, zone, card, abilities) {
     const key = ["field",card.instanceId,ability.soulSourceCard?.instanceId || "",ability.id || index].join(":") + repeat;
     if (aiSession.usedOnceKeys.has(key)) continue;
     let score = aiScoreFieldAbility(seat, card, [ability]);
+    // 複数装備を先に解決し、手札からの追加装備でゲージを使い切らない。
+    if (script.filter(s => s.op === "equipSelectedAsItem").length > 1) score += 30;
     if (grant || deploy) {
       const filter = (grant || source)?.filter || {};
       if (!soul.some(c => matchesCardFilter(c, filter))) continue;
@@ -2570,11 +2651,29 @@ function expertFieldActions(seat, zone, card, abilities) {
 
 function expertSelection(entries, options) {
   const seat = options.promptSeat;
+  if (options.purpose === "branch" && state.pendingAttack?.defender === seat) {
+    const guard = entries.find(e => e.option?.script?.some(effect => effect.op === "preventNextDamage" && effect.all));
+    if (guard) return [guard];
+  }
   if (options.purpose === "ability-pick" && expertIntent?.seat === seat) {
     const a = expertIntent.ability;
     const pick = entries.find(e => e.ability === a || (a.id && e.ability?.id === a.id &&
       e.ability.soulSourceCard?.instanceId === a.soulSourceCard?.instanceId));
     if (pick) return [pick];
+  }
+  if (options.purpose === "cost" && options.min === 1 && options.max === 1 && entries.every(e => e.source === "field")) {
+    const source = state.selected?.source === "hand" && state.selected.owner === seat && getSelectedCard();
+    if (source?.costs?.call?.some(c => c.op === "dropOwnFieldCard")) {
+      const choices = expertCallCostChoices(state.players[seat],source);
+      const valid = entries.filter(e => choices.some(c => c.card === e.card));
+      if (valid.length) return valid.sort((a,b) => aiEntryValue(a)-aiEntryValue(b)).slice(0,1);
+    }
+  }
+  // lookTopSelectToCall が公開した候補のみを使い、支払えない任意コールは辞退。
+  if (options.purpose === "call" && options.min === 0 && options.max === 1) {
+    const p = state.players[seat];
+    return entries.filter(e => e.card && aiCanPayCardCost(p,e.card,"call"))
+      .sort((a,b) => aiEntryValue(b)-aiEntryValue(a)).slice(0,1);
   }
   if (options.aiCallZone) {
     const field = state.players[seat].field;

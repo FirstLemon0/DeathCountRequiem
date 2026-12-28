@@ -165,7 +165,7 @@ test("追加コール時は攻撃できる味方を上書きしない", () => {
   assert.equal(ctx.aiChooseSelection(entries,{promptSeat:0,aiCallZone:true,min:1,max:1})[0].zone,"right");
 });
 
-test("超上級の実戦で星合体・着任・逆天解決後の追加コールが成立する", async () => {
+test("超上級が各ワールドの固有効果を実戦で解決する", async t => {
   const {context,api} = require("../server/engine-host").createEngineContext();
   await api.loadGameData();
   context.__BUDDYFIGHT_SERVER__=false;
@@ -176,21 +176,30 @@ test("超上級の実戦で星合体・着任・逆天解決後の追加コー�
   const original=context.addLog;
   const logs=[];
   context.addLog=(msg,...args)=>{logs.push(msg);return original(msg,...args);};
-  for (const [id,pattern] of [
+  for (const [id,pattern,seed=101] of [
     ["bf-h-td01-dragonic-star",/竜装機.*ソウルに入れました/],
     ["recommend-201706-3",/サツキで.*コールしました/],
     ["recommend-201802-4",/サツキGのソウルからコールできる[\s\S]*サツキGで.*コールしました/],
-  ]) {
+    ["recommend-201605-14",/THE チームワーク.*全てゲージ/,404],
+    ["recommend-201605-15",/デウクルーザ.*効果で.*コールしました/,401],
+    ["recommend-201612-7",/ロン・リモートにより.*ダメージ/,401],
+    ["recommend-201702-14",/凍てつく星辰を配置しました/,401],
+    ["recommend-201707-5",/トイレ-でトイレの華子さんを.*コールしました/,401],
+    ["recommend-201712-4",/レヴァンティンの能力を解決しました/,402],
+    ["recommend-201712-7",/モンスターエッグで.*コールしました/,401],
+    ["bf-x-td02-konton-no-shihaisha",/ギアゴッドⅦを.*コールし/,401],
+    ["bf-h-sd02-sunshine-heroes",/フィーアを装備しました/,401],
+  ]) await t.test(id,async () => {
     logs.length=0;
     api.elements.p1DeckSelect.value=api.elements.p2DeckSelect.value=id;
     cpu.setSeats([true,true]);
     cpu.setLevel("expert");
-    api.newGame({seed:101});
+    api.newGame({seed});
     for(let i=0;i<8 && cpu.hasWork();i++) await cpu.pump();
     assert.equal(cpu.session.errorCount,0);
     assert.ok(api.getState().winner);
     assert.ok(pattern.test(logs.join("\n")),id);
-  }
+  });
 });
 
 test("必殺技の致死条件がそろったら4ゲージと空きセンターを残す", () => {
@@ -245,4 +254,46 @@ test("超上級は連携と単騎で攻撃者を二重計上せず、別の二�
   assert.equal(ctx.expertPlanAttack(0,actions).key,"link:a+b:fighter");
   state.turnCount=1;
   assert.equal(ctx.expertPlanAttack(0,actions).key,"attack:a:left");
+});
+
+test("設置は同名制限を守り、設置魔法を攻撃者にしない", () => {
+  ai.setLevel("expert",0);
+  state.phase="main";
+  const spell=unit("set",0,0,{type:"spell",keywords:["set"],uniqueSet:true,world:own.hand[0].world});
+  own.hand=[spell];
+  assert.equal(ctx.expertCanSet(0,spell),true);
+  const zone=ctx.firstEmptySetZone(own);
+  own.field[zone]={...spell,instanceId:"placed"};
+  assert.equal(ctx.expertCanSet(0,spell),false);
+  state.phase="attack";
+  assert.ok(!ai.enumerateAttacks(0).some(a=>a.key.includes("placed")));
+});
+
+test("連携誘発は条件に合う攻撃者と、単騎の致死打点を確認する", () => {
+  ai.setLevel("expert",0);
+  const a=own.field.left=unit("a");
+  own.field.right=unit("b");
+  own.field[ctx.firstEmptySetZone(own)]=unit("mission",0,0,{type:"spell",abilities:[{
+    id:"mission",kind:"triggered",event:"allyLinkAttack",
+    conditions:[{op:"eventAttackersMatch",filter:{attribute:"冒険者"}}]
+  }]});
+  const links=()=>ai.enumerateAttacks(0).filter(x=>x.key==="link:a+b:fighter");
+  assert.equal(links().length,0);
+  a.attributes=["冒険者"];
+  assert.equal(links().length,1);
+  enemy.life=2;
+  assert.equal(links().length,0);
+});
+
+test("防御分岐のために攻撃前の自軍装備を消費しない", () => {
+  ai.setLevel("expert",0);
+  const card=unit("wall",0,0,{type:"spell"});
+  const ability={id:"guard",kind:"activated",timing:["counter"],
+    cost:[{op:"dropOwnFieldCard",amount:1}],script:[{op:"chooseBranch",options:[
+      {script:[{op:"draw",amount:1}]},{script:[{op:"preventNextDamage",all:true}]}
+    ]}]};
+  assert.equal(ctx.expertFieldActions(0,"set",card,[ability]).length,0);
+  state.pendingAttack={defender:0,targetType:"fighter"};
+  const entries=ability.script[0].options.map(option=>({option}));
+  assert.equal(ctx.aiChooseSelection(entries,{promptSeat:0,purpose:"branch",min:1,max:1})[0],entries[1]);
 });
